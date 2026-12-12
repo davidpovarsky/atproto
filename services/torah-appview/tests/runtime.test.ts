@@ -4,12 +4,13 @@ import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import express from 'express'
 import { Pool } from 'pg'
-import { describe, expect, test } from 'vitest'
+import { assert, describe, expect, test } from 'vitest'
 import { lexicons } from '@atproto/api'
 import * as bsync from '@atproto/bsync'
 import { TID } from '@atproto/common'
 import { Secp256k1Keypair } from '@atproto/crypto'
 import { AtUri } from '@atproto/syntax'
+import { createServiceJwt } from '@atproto/xrpc-server'
 import { cidForLex } from '../../../packages/lex/lex-cbor/dist/index.js'
 import type { LexMap } from '../../../packages/lex/lex-data/dist/index.js'
 import { WriteOpAction } from '../../../packages/repo/dist/index.js'
@@ -258,6 +259,57 @@ const sharedPostTest = it.extend(
 )
 
 describe('integrated independent AppView runtime', () => {
+  it('refuses push registration honestly when the real runtime has no Courier', async ({
+    runtime,
+  }) => {
+    const did = 'did:plc:pppppppppppppppppppppppp'
+    const key = await Secp256k1Keypair.create()
+    const cache = runtime.dataplane.idResolver.did.cache
+    assert(cache)
+    await using cleanup = new AsyncDisposableStack()
+    cleanup.defer(() => cache.clearEntry(did))
+    // @NOTE Only this identity document is a fixture. The request traverses
+    // real HTTP, the scoped verifier and the runtime's actual local dataplane.
+    await cache.cacheDid(did, {
+      id: did,
+      verificationMethod: [
+        {
+          id: `${did}#atproto`,
+          type: 'Multikey',
+          controller: did,
+          publicKeyMultibase: key.did().slice('did:key:'.length),
+        },
+      ],
+    })
+    expect(runtime.appview.ctx.courierClient).toBeUndefined()
+    expect(runtime.appview.ctx.cfg.courierUrl).toBeUndefined()
+    expect(runtime.appview.ctx.cfg.courierIgnoreBadTls).toBe(false)
+    for (const name of ['registerPush', 'unregisterPush']) {
+      const method = `app.bsky.notification.${name}`
+      const token = await createServiceJwt({
+        iss: did,
+        aud: runtime.appview.ctx.cfg.serverDid,
+        lxm: method,
+        keypair: key,
+      })
+      const response = await fetch(`${runtime.url}/xrpc/${method}`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          serviceDid: runtime.appview.ctx.cfg.serverDid,
+          platform: 'ios',
+          appId: 'test.torah.synthetic',
+          token: 'synthetic-local-token-not-a-device-token',
+        }),
+      })
+      expect(response.status).toBe(501)
+      expect((await response.json()).error).toBe('MethodNotImplemented')
+    }
+  }, 30_000)
+
   sharedPostTest(
     'migrates and starts the real local AppView while retaining authenticated chat',
     async ({ runtime }) => {

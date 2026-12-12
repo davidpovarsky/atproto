@@ -53,6 +53,39 @@ The new notification query bounds use upstream defaults (300 minimum raw items,
 The official-network feed-generator DID set is empty for this independent
 deployment, preserving the maintained local feed path.
 
+## Push registration capability
+
+Push registration is available only when an operator explicitly configures the
+existing upstream Courier integration. With no Courier, authenticated
+`app.bsky.notification.registerPush` and `unregisterPush` requests return HTTP
+501 with the standard `MethodNotImplemented` error and `Cache-Control: no-store`.
+The unavailable path still validates the pinned input and account write scope;
+it neither acknowledges a registration nor stores or forwards the supplied
+token. It has no default public delivery destination.
+
+The executable reads the upstream settings `BSKY_COURIER_URL`, optional
+`BSKY_COURIER_API_KEY`, and `BSKY_COURIER_HTTP_VERSION` (`2` by default, or
+`1.1` for an explicitly configured HTTP/1.1 service). Programmatic startup uses
+the equivalent `courier` option. An HTTP(S) URL may include a path prefix, but
+embedded credentials, query parameters and fragments are rejected without
+reflecting configuration values. Use a project-owned, operator-managed endpoint;
+HTTP supports a trusted internal transport, while HTTPS retains certificate
+verification. This wrapper does not expose `BSKY_COURIER_IGNORE_BAD_TLS`.
+
+When Courier is configured, both requests pass through to the unchanged
+upstream handlers and official Connect client. They retain signed method scope,
+the `serviceDid`/JWT audience match, supported platform validation, application
+ID, age restriction, Courier authentication and failure behavior. No new
+notification provider, retry scheduler or token database is introduced here.
+Removing Courier configuration and restarting restores the explicit refusal; it
+does not revoke tokens already held by a previously configured Courier.
+
+A successful registration acknowledges only Courier's registration operation.
+It does not establish device authorization, APNs/FCM delivery, signing capability
+or notification arrival. Those require separate authorized provider
+configuration and real-device acceptance. Local checks use synthetic tokens and
+an isolated official-protocol registration receiver that cannot send a push.
+
 ## Avatar thumbnail compatibility
 
 The current client requests `/img/avatar_thumbnail/plain/<did>/<cid>`, while

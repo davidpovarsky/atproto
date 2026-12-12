@@ -1,3 +1,4 @@
+import { readCourierOptions } from './push.ts'
 import { startTorahAppView } from './runtime.ts'
 
 function requiredEnv(name: string): string {
@@ -18,6 +19,7 @@ async function main() {
     bsyncApiKey: requiredEnv('TORAH_APPVIEW_BSYNC_API_KEY'),
     plcUrl: process.env.TORAH_APPVIEW_PLC_URL || 'https://plc.directory',
     chatDid: process.env.TORAH_APPVIEW_CHAT_DID,
+    courier: readCourierOptions(),
   })
   console.log(`Torah Social AppView running at ${publicUrl}`)
   console.log(`AppView DID: ${runtime.appview.ctx.cfg.serverDid}`)

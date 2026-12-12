@@ -8,6 +8,11 @@ import { createChatAuthenticator } from './chat-auth.ts'
 import { createChatPresentationFactory } from './chat-embeds.ts'
 import { createChatRouter, initChatTables } from './chat.ts'
 import { installAvatarThumbnailAlias } from './image-compat.ts'
+import {
+  type CourierOptions,
+  createPushAvailabilityRouter,
+  validateCourierOptions,
+} from './push.ts'
 import { createReportsRouter, initReportTables } from './reports.ts'
 
 export type TorahAppViewOptions = {
@@ -19,6 +24,7 @@ export type TorahAppViewOptions = {
   bsyncApiKey: string
   plcUrl: string
   chatDid?: string
+  courier?: CourierOptions
   appviewPort?: number
   bsyncPort?: number
   dataplanePort?: number
@@ -26,6 +32,7 @@ export type TorahAppViewOptions = {
 
 /** Starts the independent AppView and owns every resource until disposal. */
 export async function startTorahAppView(options: TorahAppViewOptions) {
+  validateCourierOptions(options.courier)
   await using stack = new AsyncDisposableStack()
   const signingKey = await Secp256k1Keypair.import(options.signingKeyHex)
   const serverDid = signingKey.did() as DidString
@@ -96,6 +103,10 @@ export async function startTorahAppView(options: TorahAppViewOptions) {
     bsyncApiKey: options.bsyncApiKey,
     bsyncHttpVersion: '1.1',
     bsyncIgnoreBadTls: false,
+    courierUrl: options.courier?.url,
+    courierApiKey: options.courier?.apiKey,
+    courierHttpVersion: options.courier?.httpVersion ?? '2',
+    courierIgnoreBadTls: false,
     didPlcUrl: options.plcUrl,
     modServiceDid: serverDid,
     adminPasswords: [options.adminPassword],
@@ -125,6 +136,12 @@ export async function startTorahAppView(options: TorahAppViewOptions) {
 
   const accountAuthenticator = createChatAuthenticator(appview.ctx.authVerifier)
   const serviceRouter = Router()
+  serviceRouter.use(
+    createPushAvailabilityRouter(
+      Boolean(appview.ctx.courierClient),
+      accountAuthenticator,
+    ),
+  )
   serviceRouter.use(createReportsRouter(chatDb, accountAuthenticator))
   serviceRouter.use(
     createChatRouter(
