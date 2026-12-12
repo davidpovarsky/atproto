@@ -43,6 +43,7 @@ jobs:
       TORAH_CHAT_TEST_DATABASE_URL: postgres://torah_chat_test:torah_chat_test@127.0.0.1:5432/torah_chat_test
       TORAH_CHAT_EVENTS_TEST_DATABASE_URL: postgres://torah_chat_test:torah_chat_test@127.0.0.1:5432/torah_chat_events_test
       TORAH_APPVIEW_RUNTIME_TEST_DATABASE_URL: postgres://torah_chat_test:torah_chat_test@127.0.0.1:5432/torah_appview_runtime_test
+      TORAH_REPORT_TEST_DATABASE_URL: postgres://torah_chat_test:torah_chat_test@127.0.0.1:5432/torah_report_test
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1
@@ -72,6 +73,7 @@ jobs:
           try {
             await client.query('CREATE DATABASE torah_chat_events_test')
             await client.query('CREATE DATABASE torah_appview_runtime_test')
+            await client.query('CREATE DATABASE torah_report_test')
           } finally {
             await client.end()
           }

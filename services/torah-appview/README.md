@@ -354,6 +354,63 @@ Account tombstones, private-deletion markers and their guards must survive any
 rollback or restore. Running older code that ignores them, or restoring an older
 database without reconciling later deletions, can expose removed content again.
 
+## Local moderation report receipts
+
+`POST /xrpc/com.atproto.moderation.createReport` accepts a real authenticated
+report and commits a private local receipt. It reuses the existing account-only
+write verifier, requiring the configured audience and this exact method. A
+correctly signed remote account absent from the local actor index cannot use the
+inbox. Indexed inactive actors may still report; inactivity alone does not remove
+the ability to report abuse.
+
+| Subject `$type`                   | Required fields               | Local acceptance check                                                                                                                                       |
+| --------------------------------- | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `com.atproto.admin.defs#repoRef`  | `did`                         | Account exists in the local actor index.                                                                                                                     |
+| `com.atproto.repo.strongRef`      | `uri`, `cid`                  | The exact URI and CID exist in the local record index.                                                                                                       |
+| `chat.bsky.convo.defs#messageRef` | `did`, `convoId`, `messageId` | Caller is a current member with an enabled chat account; message belongs to that conversation and sender, is not deleted, and is not hidden for this caller. |
+| `chat.bsky.convo.defs#convoRef`   | `did`, `convoId`              | Caller has the same current access, and the referenced DID is a member of that conversation.                                                                 |
+
+The endpoint validates the pinned input schema and explicitly validates chat's
+open-union arms. Unknown subject types are rejected. It stores only normalized
+reference fields, the submitted reason/tool metadata, the verified reporter DID
+and the database timestamp. It does not copy a post/message body, accept a client
+claim about `reportedBy`, forward to another service, or expose public report
+listing. A short shared chat-head lock serializes private-target checks with
+hiding, leaving and account-erasure mutations, without advancing chat revisions.
+
+The new `torah_report` table belongs to this service. Upstream's separate legacy
+`moderation_report` and resolution tables, including historical rows, are left
+untouched. Reinitialization preserves both sets of records. A receipt remains
+after its indexed subject is deleted so its reference and submitted reason can
+be reviewed. No automatic retention/purge job or staff-review/action API is added
+by this endpoint; storage is not a claim that a moderator has reviewed a report.
+
+Successful output is the pinned object `{id, reasonType, reason?, subject,
+reportedBy, createdAt}` with `Cache-Control: no-store`, returned only after
+transaction commit. IDs are positive JSON-safe integers. Unsupported subject
+types return 400 `UnsupportedSubject`; an absent account or exact record/CID
+returns 400 `SubjectNotFound`. Unavailable private targets use one generic 403
+`Forbidden` response. Authentication retains the verifier's 401/403 errors.
+Malformed inputs return 400, an oversized JSON body returns 413 (100 KiB limit),
+and a database failure returns an error without a false receipt. GET is not a
+supported report mutation. A transport failure after a committed response can
+still require reconciliation; the protocol has no client idempotency key.
+
+The existing moderation identity is `runtime.appview.ctx.cfg.modServiceDid`,
+currently derived from `Secp256k1Keypair.import(TORAH_APPVIEW_SIGNING_KEY).did()`.
+There is no new production identity, invented labeler profile, DID-document
+publication or separate moderator setting in this change. Cohosted clients may
+use the already configured AppView service route and its accepted audience.
+An explicit `#atproto_labeler` discovery route is a separate deployment concern:
+the PDS only special-cases its exact configured `#bsky_appview` target, and its
+report handler retains protected outbound fetching. This receipt does not claim
+that public discovery or the complete PDS/Web/native reporting journey passed.
+
+Backups must include `torah_report` alongside the prior tables. Rolling back to
+an older service leaves rows intact but removes report acceptance; it must not be
+presented as a functioning moderation inbox. Existing chat privacy guards remain
+mandatory during any rollback.
+
 ## Chat notification preferences
 
 The authenticated `chat.bsky.notification.getPreferences` and `putPreferences`
@@ -378,6 +435,7 @@ pnpm test:unit
 TORAH_CHAT_TEST_DATABASE_URL=postgresql://user:password@127.0.0.1:15432/chat_test pnpm test tests/chat-unread-counts.test.ts
 TORAH_CHAT_EVENTS_TEST_DATABASE_URL=postgresql://user:password@127.0.0.1:15432/torah_chat_events_test pnpm test tests/chat-events.test.ts
 TORAH_APPVIEW_RUNTIME_TEST_DATABASE_URL=postgresql://user:password@127.0.0.1:15432/torah_appview_runtime_test pnpm test tests/runtime.test.ts
+TORAH_REPORT_TEST_DATABASE_URL=postgresql://user:password@127.0.0.1:15432/torah_report_test pnpm test tests/reports.test.ts
 pnpm run verify:types
 ```
 
@@ -427,7 +485,16 @@ additional router accepts only fixture-owned header actors; real signed verifier
 coverage remains in the separate security suite. The declared repository source
 is an empty local fixture: this suite does not certify firehose content ingestion
 or the complete PDS chat proxy/client journey.
-The dedicated CI workflow creates all three separate databases.
+The dedicated CI workflow creates all four separate databases.
+
+The report suite uses its own empty loopback database and real HTTP requests
+with P256/Secp256k1 service tokens verified by the installed AuthVerifier. Its
+identity-key resolver is a synthetic fixture, while all report/privacy state is
+genuine PostgreSQL. It covers all accepted subject kinds, method/audience/issuer
+validation, local actor scope, exact record CIDs, private visibility and a
+concurrent hide, bounded input, rollback, legacy-data preservation and persistence
+through a separate Node process. The full runtime suite also verifies that the
+endpoint is mounted with authentication after real upstream migrations.
 
 This package is intentionally excluded from the root Vitest unit workspace:
 its complete suite requires PostgreSQL, but no Redis service.

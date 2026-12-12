@@ -5,6 +5,7 @@
     "./runtime.ts",
     "./chat-auth.ts",
     "./chat-embeds.ts",
+    "./reports.ts",
     "./chat.ts",
     "./image-compat.ts",
   ],

@@ -268,16 +268,30 @@ describe('integrated independent AppView runtime', () => {
         `${runtime.url}/xrpc/chat.bsky.convo.getLog`,
       )
       expect(anonymous.status).toBe(401)
+      const anonymousReport = await fetch(
+        `${runtime.url}/xrpc/com.atproto.moderation.createReport`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            reasonType: 'com.atproto.moderation.defs#reasonOther',
+            subject: { $type: 'com.atproto.admin.defs#repoRef', did: A },
+          }),
+        },
+      )
+      expect(anonymousReport.status).toBe(401)
       expect(runtime.bsyncService.ctx.dataplaneClients).toHaveLength(1)
       expect(runtime.appview.ctx.cfg.dataplaneIgnoreBadTls).toBe(false)
       expect(runtime.appview.ctx.cfg.bsyncIgnoreBadTls).toBe(false)
       const tables = await runtime.pool.query(`
       SELECT to_regclass('torah_appview.chat_event') AS event,
-             to_regclass('torah_bsync.operation') AS operation
+             to_regclass('torah_bsync.operation') AS operation,
+             to_regclass('torah_appview.torah_report') AS report
     `)
       expect(tables.rows[0]).toEqual({
         event: 'torah_appview.chat_event',
         operation: 'torah_bsync.operation',
+        report: 'torah_appview.torah_report',
       })
     },
     30_000,

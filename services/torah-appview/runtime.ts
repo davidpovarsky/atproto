@@ -1,4 +1,5 @@
 import type { AddressInfo } from 'node:net'
+import { Router } from 'express'
 import * as bsky from '@atproto/bsky'
 import * as bsync from '@atproto/bsync'
 import { Secp256k1Keypair } from '@atproto/crypto'
@@ -7,6 +8,7 @@ import { createChatAuthenticator } from './chat-auth.ts'
 import { createChatPresentationFactory } from './chat-embeds.ts'
 import { createChatRouter, initChatTables } from './chat.ts'
 import { installAvatarThumbnailAlias } from './image-compat.ts'
+import { createReportsRouter, initReportTables } from './reports.ts'
 
 export type TorahAppViewOptions = {
   dbUrl: string
@@ -40,6 +42,7 @@ export async function startTorahAppView(options: TorahAppViewOptions) {
   stack.defer(() => db.close())
   await db.migrateToLatestOrThrow()
   await initChatTables(db.pool)
+  await initReportTables(db.pool)
   // Presentation queries use the AppView dataplane pool. Keep held chat export
   // snapshots/writers in a separate bounded pool so they cannot starve it.
   const chatDb = new bsky.Database({
@@ -120,18 +123,23 @@ export async function startTorahAppView(options: TorahAppViewOptions) {
   // The separate production dataplane transport assumes HTTP/2.
   bsyncService.ctx.dataplaneClients = [appview.ctx.dataplane]
 
-  const chatRouter = createChatRouter(
-    chatDb,
-    createChatAuthenticator(appview.ctx.authVerifier),
-    createChatPresentationFactory(appview.ctx),
+  const accountAuthenticator = createChatAuthenticator(appview.ctx.authVerifier)
+  const serviceRouter = Router()
+  serviceRouter.use(createReportsRouter(chatDb, accountAuthenticator))
+  serviceRouter.use(
+    createChatRouter(
+      chatDb,
+      accountAuthenticator,
+      createChatPresentationFactory(appview.ctx),
+    ),
   )
-  appview.app.use(chatRouter)
+  appview.app.use(serviceRouter)
   const routes = (appview.app as any)._router.stack
   const chatLayer = routes.pop()
   const serverIndex = routes.findIndex((layer: any) => layer.name === 'router')
   if (serverIndex !== -1) routes.splice(serverIndex, 0, chatLayer)
   else routes.unshift(chatLayer)
-  installAvatarThumbnailAlias(appview.app, chatRouter)
+  installAvatarThumbnailAlias(appview.app, serviceRouter)
 
   const bsyncSub = new bsky.BsyncSubscription({ config, db })
   stack.defer(() => bsyncSub.destroy())
