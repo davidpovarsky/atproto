@@ -128,7 +128,10 @@ async function request(
   body?: unknown,
   query: Record<string, string> = {},
 ) {
-  const url = new URL(`/xrpc/chat.bsky.convo.${nsid}`, baseUrl)
+  const methodId = nsid.startsWith('chat.bsky.')
+    ? nsid
+    : `chat.bsky.convo.${nsid}`
+  const url = new URL(`/xrpc/${methodId}`, baseUrl)
   url.search = new URLSearchParams(query).toString()
   const response = await fetch(url, {
     method,
@@ -1312,4 +1315,554 @@ describe('member pages, private deletion and reactions', () => {
         .messages[0].reactions,
     ).toHaveLength(1)
   })
+})
+
+describe('account deletion, export and notification preferences', () => {
+  const getPreferences = 'chat.bsky.notification.getPreferences'
+  const putPreferences = 'chat.bsky.notification.putPreferences'
+  const deleteAccount = 'chat.bsky.actor.deleteAccount'
+  const defaults = {
+    chat: { include: 'all', push: true },
+    chatRequest: { include: 'all', push: true },
+  }
+
+  async function download(did = A) {
+    return fetch(new URL('/xrpc/chat.bsky.actor.exportAccountData', baseUrl), {
+      headers: { 'x-fixture-actor': did },
+    })
+  }
+
+  async function populateExport(convoId: string, count = 6000) {
+    await pool.query(
+      `INSERT INTO torah_appview.chat_message (id, convo_id, sender_did, rev, text, sent_at)
+       SELECT 'export-' || lpad(n::text, 5, '0'), $1, $2, $3, repeat('א', 1000),
+              TIMESTAMPTZ '2026-12-01T00:00:00Z' + n * INTERVAL '1 millisecond'
+       FROM generate_series(1, $4::integer) n`,
+      [convoId, A, TID.nextStr(), count],
+    )
+  }
+
+  async function startExportFixture(exportPool: Pool) {
+    const app = express()
+    app.use(
+      createChatRouter(
+        {
+          pool: {
+            query: pool.query.bind(pool),
+            connect: exportPool.connect.bind(exportPool),
+          } as unknown as Parameters<typeof createChatRouter>[0]['pool'],
+        },
+        async () => A,
+      ),
+    )
+    const exportServer = createServer(app)
+    exportServer.listen(0, '127.0.0.1')
+    await once(exportServer, 'listening')
+    return {
+      url: `http://127.0.0.1:${(exportServer.address() as AddressInfo).port}/xrpc/chat.bsky.actor.exportAccountData`,
+      async [Symbol.asyncDispose]() {
+        exportServer.closeAllConnections()
+        await new Promise<void>((resolve, reject) =>
+          exportServer.close((error) => (error ? reject(error) : resolve())),
+        )
+      },
+    }
+  }
+
+  it('persists partial notification preferences for the verified actor without overwriting other settings', async () => {
+    const original = await request(A, 'GET', getPreferences)
+    expect(original.body.preferences).toEqual(defaults)
+    lexicons.assertValidXrpcOutput(getPreferences, original.body)
+    const first = await request(A, 'POST', putPreferences, {
+      did: B,
+      chat: { include: 'follows', push: false },
+    })
+    expect(first.status).toBe(200)
+    lexicons.assertValidXrpcOutput(putPreferences, first.body)
+    expect(first.body.preferences).toEqual({
+      ...defaults,
+      chat: { include: 'follows', push: false },
+    })
+    expect((await request(B, 'GET', getPreferences)).body.preferences).toEqual(
+      defaults,
+    )
+    const [chat, chatRequest] = await Promise.all([
+      request(A, 'POST', putPreferences, {
+        chat: { include: 'all', push: false },
+      }),
+      request(A, 'POST', putPreferences, {
+        chatRequest: { include: 'follows', push: false },
+      }),
+    ])
+    expect(chat.status).toBe(200)
+    expect(chatRequest.status).toBe(200)
+    const saved = {
+      chat: { include: 'all', push: false },
+      chatRequest: { include: 'follows', push: false },
+    }
+    await initChatTables(pool)
+    expect((await request(A, 'GET', getPreferences)).body.preferences).toEqual(
+      saved,
+    )
+    expect(
+      (await request(A, 'POST', putPreferences, {})).body.preferences,
+    ).toEqual(saved)
+    expect(
+      (
+        await pool.query(
+          'SELECT did FROM torah_appview.chat_notification_preferences',
+        )
+      ).rows,
+    ).toEqual([{ did: A }])
+  })
+
+  test.each([
+    [],
+    { chat: {} },
+    { chat: { include: 'none', push: true } },
+    { chat: { include: 'all', push: 'false' } },
+    { chatRequest: { include: 'follows' } },
+    { chatRequest: null },
+  ])('rejects invalid preference input %j without a write', async (input) => {
+    expect((await request(A, 'POST', putPreferences, input)).status).toBe(400)
+    expect(
+      (
+        await pool.query(
+          'SELECT did FROM torah_appview.chat_notification_preferences',
+        )
+      ).rows,
+    ).toEqual([])
+  })
+
+  it('rolls back a failed preference write without changing previously committed values', async () => {
+    await request(A, 'POST', putPreferences, {
+      chat: { include: 'follows', push: false },
+    })
+    await pool.query(`
+      CREATE FUNCTION torah_appview.reject_preference() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'fixture preference failure'; END; $$;
+      CREATE TRIGGER reject_preference BEFORE UPDATE ON torah_appview.chat_notification_preferences
+      FOR EACH ROW EXECUTE FUNCTION torah_appview.reject_preference();
+    `)
+    expect(
+      (
+        await request(A, 'POST', putPreferences, {
+          chat: { include: 'all', push: true },
+        })
+      ).status,
+    ).toBe(500)
+    expect(
+      (await request(A, 'GET', getPreferences)).body.preferences.chat,
+    ).toEqual({ include: 'follows', push: false })
+  })
+
+  it('deletes only the verified chat account, redacts authored content and disables every subsequent chat read or mutation', async () => {
+    const ab = await createConvo()
+    const ac = await createConvo(A, C)
+    const authored = await send(ab, 'authored private fixture')
+    const otherAuthored = await send(ac, 'authored other conversation')
+    const peer = await request(B, 'POST', 'sendMessage', {
+      convoId: ab,
+      message: { text: 'peer keeps this fixture' },
+    })
+    const hidden = await request(B, 'POST', 'sendMessage', {
+      convoId: ab,
+      message: { text: 'previously hidden fixture' },
+    })
+    await pool.query(
+      'UPDATE torah_appview.chat_message SET facets=$1, embed=$2 WHERE id=$3',
+      [
+        JSON.stringify([{ fixture: 'private facet' }]),
+        JSON.stringify({ fixture: 'private embed' }),
+        authored.id,
+      ],
+    )
+    await request(A, 'POST', 'deleteMessageForSelf', {
+      convoId: ab,
+      messageId: hidden.body.id,
+    })
+    await request(A, 'POST', 'updateRead', {
+      convoId: ab,
+      messageId: peer.body.id,
+    })
+    await request(A, 'POST', 'muteConvo', { convoId: ab })
+    await request(A, 'POST', putPreferences, {
+      chat: { include: 'follows', push: false },
+    })
+    await request(B, 'POST', putPreferences, {
+      chatRequest: { include: 'follows', push: false },
+    })
+    await request(A, 'POST', 'addReaction', {
+      convoId: ab,
+      messageId: peer.body.id,
+      value: '👍',
+    })
+    await request(B, 'POST', 'addReaction', {
+      convoId: ab,
+      messageId: peer.body.id,
+      value: '🎉',
+    })
+    const peerCursor = (await readLog(B)).cursor
+    const result = await request(A, 'POST', deleteAccount, { did: B })
+    expect(result).toEqual({ status: 200, body: {} })
+    lexicons.assertValidXrpcOutput(deleteAccount, result.body)
+    expect(
+      (await pool.query('SELECT did FROM torah_appview.chat_deleted_account'))
+        .rows,
+    ).toEqual([{ did: A }])
+    expect(
+      (
+        await pool.query(
+          'SELECT id, text, facets, embed, deleted FROM torah_appview.chat_message WHERE sender_did=$1 ORDER BY id',
+          [A],
+        )
+      ).rows,
+    ).toEqual(
+      [authored, otherAuthored]
+        .sort((x, y) => x.id.localeCompare(y.id))
+        .map((message) => ({
+          id: message.id,
+          text: '',
+          facets: null,
+          embed: null,
+          deleted: true,
+        })),
+    )
+    const peerHistory = (
+      await request(B, 'GET', 'getMessages', undefined, { convoId: ab })
+    ).body.messages
+    expect(
+      peerHistory.map((message: { text: string }) => message.text),
+    ).toEqual(['previously hidden fixture', 'peer keeps this fixture'])
+    expect(
+      peerHistory[1].reactions.map(
+        (reaction: { sender: { did: string } }) => reaction.sender.did,
+      ),
+    ).toEqual([B])
+    const peerLog = await readLog(B, peerCursor)
+    expect(peerLog.logs.map((event: { $type: string }) => event.$type)).toEqual(
+      [
+        'chat.bsky.convo.defs#logDeleteMessage',
+        'chat.bsky.convo.defs#logRemoveReaction',
+      ],
+    )
+    lexicons.assertValidXrpcOutput('chat.bsky.convo.getLog', peerLog)
+    expect(JSON.stringify(peerLog)).not.toContain(authored.text)
+    const fullReplay = await readLog(B, '2222222222222')
+    expect(JSON.stringify(fullReplay)).not.toContain('private facet')
+    expect(JSON.stringify(fullReplay)).not.toContain('private embed')
+    expect(JSON.stringify(fullReplay)).not.toContain(authored.text)
+    const peerView = (
+      await request(B, 'GET', 'getConvo', undefined, { convoId: ab })
+    ).body.convo
+    expect(peerView.members).toHaveLength(2)
+    expect(
+      peerView.members.find((member: { did: string }) => member.did === A),
+    ).toMatchObject({ chatDisabled: true, handle: 'handle.invalid' })
+    expect(
+      (
+        await request(B, 'POST', 'sendMessage', {
+          convoId: ab,
+          message: { text: 'must be rejected' },
+        })
+      ).status,
+    ).toBe(403)
+    expect(
+      (await request(C, 'POST', 'getConvoForMembers', { members: [A] })).status,
+    ).toBe(403)
+    for (const [method, nsid, body] of [
+      ['GET', 'getLog', undefined],
+      ['GET', 'listConvos', undefined],
+      ['GET', getPreferences, undefined],
+      ['POST', putPreferences, { chat: { include: 'all', push: true } }],
+      ['POST', 'getConvoForMembers', { members: [B] }],
+      ['POST', 'updateAllRead', {}],
+    ] as const) {
+      const denied = await request(A, method, nsid, body)
+      expect(denied.status).toBe(403)
+      expect(denied.body.error).toBe('AccountDeleted')
+    }
+    expect((await download()).status).toBe(403)
+    expect(
+      (await request(A, 'GET', 'chat.bsky.actor.getStatus')).body.chatDisabled,
+    ).toBe(true)
+    expect(
+      (await request(B, 'GET', 'chat.bsky.actor.getStatus')).body.chatDisabled,
+    ).toBe(false)
+    for (const table of [
+      'chat_event_recipient',
+      'chat_message_hidden',
+      'chat_notification_preferences',
+    ])
+      expect(
+        (
+          await pool.query(
+            `SELECT did FROM torah_appview.${table} WHERE did=$1`,
+            [A],
+          )
+        ).rows,
+      ).toEqual([])
+    expect(
+      (
+        await pool.query(
+          'SELECT last_read_message_id, muted FROM torah_appview.chat_member WHERE did=$1',
+          [A],
+        )
+      ).rows.every(
+        (row) => row.last_read_message_id === null && row.muted === false,
+      ),
+    ).toBe(true)
+    expect(
+      (await request(B, 'GET', getPreferences)).body.preferences.chatRequest,
+    ).toEqual({ include: 'follows', push: false })
+    const head = (
+      await pool.query('SELECT rev FROM torah_appview.chat_log_head')
+    ).rows
+    expect((await request(A, 'POST', deleteAccount)).status).toBe(200)
+    expect(
+      (await pool.query('SELECT rev FROM torah_appview.chat_log_head')).rows,
+    ).toEqual(head)
+    expect((await readLog(B, peerLog.cursor)).logs).toEqual([])
+  })
+
+  it('rolls back account erasure and all peer deliveries together when a delivery fails', async () => {
+    const convoId = await createConvo()
+    const message = await send(convoId, 'must survive failed deletion')
+    await request(A, 'POST', putPreferences, {
+      chat: { include: 'follows', push: false },
+    })
+    const cursor = (await readLog(B)).cursor
+    const head = (
+      await pool.query('SELECT rev FROM torah_appview.chat_log_head')
+    ).rows
+    await pool.query(`
+      CREATE FUNCTION torah_appview.reject_account_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'fixture deletion failure'; END; $$;
+      CREATE TRIGGER reject_account_delete BEFORE INSERT ON torah_appview.chat_event_recipient
+      FOR EACH ROW WHEN (NEW.did = '${B}') EXECUTE FUNCTION torah_appview.reject_account_delete();
+    `)
+    expect((await request(A, 'POST', deleteAccount)).status).toBe(500)
+    expect(
+      (await pool.query('SELECT did FROM torah_appview.chat_deleted_account'))
+        .rows,
+    ).toEqual([])
+    expect(
+      (await pool.query('SELECT rev FROM torah_appview.chat_log_head')).rows,
+    ).toEqual(head)
+    expect(
+      (await request(A, 'GET', 'getMessages', undefined, { convoId })).body
+        .messages[0].text,
+    ).toBe(message.text)
+    expect(
+      (await request(A, 'GET', getPreferences)).body.preferences.chat.push,
+    ).toBe(false)
+    expect((await readLog(B, cursor)).logs).toEqual([])
+    await pool.query(
+      'DROP TRIGGER reject_account_delete ON torah_appview.chat_event_recipient',
+    )
+    expect((await request(A, 'POST', deleteAccount)).status).toBe(200)
+  })
+
+  it('does not resurrect preferences when deletion and a preference update are concurrent', async () => {
+    const [deletion, update] = await Promise.all([
+      request(A, 'POST', deleteAccount),
+      request(A, 'POST', putPreferences, {
+        chat: { include: 'follows', push: false },
+      }),
+    ])
+    expect(deletion.status).toBe(200)
+    expect([200, 403]).toContain(update.status)
+    expect(
+      (await pool.query('SELECT did FROM torah_appview.chat_deleted_account'))
+        .rows,
+    ).toEqual([{ did: A }])
+    expect(
+      (
+        await pool.query(
+          'SELECT did FROM torah_appview.chat_notification_preferences',
+        )
+      ).rows,
+    ).toEqual([])
+  })
+
+  it('exports actual JSONL bytes containing only current caller-visible conversations, messages and preferences', async () => {
+    const ab = await createConvo()
+    const ac = await createConvo(A, C)
+    const bc = await createConvo(B, C)
+    await send(ab, 'own exported fixture')
+    const hidden = await request(B, 'POST', 'sendMessage', {
+      convoId: ab,
+      message: { text: 'must not export hidden fixture' },
+    })
+    await request(A, 'POST', 'deleteMessageForSelf', {
+      convoId: ab,
+      messageId: hidden.body.id,
+    })
+    await request(C, 'POST', 'sendMessage', {
+      convoId: ac,
+      message: { text: 'must not export left conversation' },
+    })
+    await request(A, 'POST', 'leaveConvo', { convoId: ac })
+    await request(B, 'POST', 'sendMessage', {
+      convoId: bc,
+      message: { text: 'must not export unrelated conversation' },
+    })
+    await request(A, 'POST', putPreferences, {
+      chat: { include: 'follows', push: false },
+    })
+    await request(B, 'POST', 'muteConvo', { convoId: ab })
+    const response = await download()
+    expect(response.status).toBe(200)
+    expect(response.headers.get('content-type')).toBe(
+      'application/jsonl; charset=utf-8',
+    )
+    expect(response.headers.get('cache-control')).toBe('no-store')
+    const text = await response.text()
+    const records = text
+      .trimEnd()
+      .split('\n')
+      .map((line) => JSON.parse(line))
+    expect(text.endsWith('\n')).toBe(true)
+    expect(records.map((record) => record.type)).toEqual([
+      'metadata',
+      'preferences',
+      'conversation',
+      'message',
+      'complete',
+    ])
+    expect(records[0]).toMatchObject({ version: 1, did: A })
+    expect(records[1].preferences.chat).toEqual({
+      include: 'follows',
+      push: false,
+    })
+    expect(records[2].convo).toMatchObject({ id: ab, muted: false })
+    expect(records[3].message.text).toBe('own exported fixture')
+    expect(records.at(-1).records).toBe(records.length - 1)
+    expect(text).not.toContain('must not export')
+    lexicons.assertValidXrpcOutput('chat.bsky.convo.getMessages', {
+      messages: [records[3].message],
+    })
+  })
+
+  it('streams bounded pages from one snapshot without holding the write head and releases the read transaction on cancellation', async () => {
+    const convoId = await createConvo()
+    const count = 6000
+    await populateExport(convoId, count)
+    const response = await download()
+    expect(response.status).toBe(200)
+    // Receiving headers means the export has established its read snapshot.
+    const later = await request(B, 'POST', 'sendMessage', {
+      convoId,
+      message: { text: 'after export snapshot' },
+    })
+    expect(later.status).toBe(200)
+    const records = (await response.text())
+      .trimEnd()
+      .split('\n')
+      .map((line) => JSON.parse(line))
+    const messages = records.filter((record) => record.type === 'message')
+    expect(messages).toHaveLength(count)
+    expect(new Set(messages.map((record) => record.message.id)).size).toBe(
+      count,
+    )
+    expect(messages.some((record) => record.message.id === later.body.id)).toBe(
+      false,
+    )
+    expect(records.at(-1)).toEqual({
+      type: 'complete',
+      records: records.length - 1,
+    })
+    const canceled = await download()
+    expect(canceled.status).toBe(200)
+    await canceled.body!.cancel()
+    const deadline = Date.now() + 3000
+    let open = 1
+    while (Date.now() < deadline) {
+      const result = await pool.query<{ count: number }>(
+        "SELECT COUNT(*)::int AS count FROM pg_stat_activity WHERE application_name = 'torah-chat-events-tests' AND xact_start IS NOT NULL AND pid <> pg_backend_pid()",
+      )
+      open = result.rows[0].count
+      if (!open) break
+      await delay(20)
+    }
+    expect(open).toBe(0)
+    expect(
+      (
+        await request(B, 'POST', 'sendMessage', {
+          convoId,
+          message: { text: 'after canceled export' },
+        })
+      ).status,
+    ).toBe(200)
+  }, 20_000)
+
+  it('releases an export connection acquired after the HTTP client has disconnected', async () => {
+    const exportPool = new Pool({
+      connectionString,
+      max: 1,
+      application_name: 'torah-chat-queued-export-test',
+    })
+    const held = await exportPool.connect()
+    let released = false
+    const controller = new AbortController()
+    try {
+      await using fixture = await startExportFixture(exportPool)
+      const pending = fetch(fixture.url, { signal: controller.signal })
+      const deadline = Date.now() + 3000
+      while (!exportPool.waitingCount && Date.now() < deadline) await delay(20)
+      expect(exportPool.waitingCount).toBe(1)
+      controller.abort()
+      await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+      held.release()
+      released = true
+      const releasedBy = Date.now() + 3000
+      while (exportPool.idleCount !== 1 && Date.now() < releasedBy)
+        await delay(20)
+      expect(exportPool.idleCount).toBe(1)
+      expect(exportPool.waitingCount).toBe(0)
+      const idle = await pool.query(
+        "SELECT state FROM pg_stat_activity WHERE application_name = 'torah-chat-queued-export-test'",
+      )
+      expect(idle.rows).toEqual([{ state: 'idle' }])
+    } finally {
+      controller.abort()
+      if (!released) held.release()
+      await exportPool.end()
+    }
+  }, 10_000)
+
+  it('handles a PostgreSQL connection error during export backpressure without an unhandled client error', async () => {
+    const convoId = await createConvo()
+    await populateExport(convoId)
+    const response = await download()
+    expect(response.status).toBe(200)
+    let exportPid: number | undefined
+    const deadline = Date.now() + 3000
+    while (!exportPid && Date.now() < deadline) {
+      const active = await pool.query<{ pid: number }>(
+        "SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND application_name = 'torah-chat-events-tests' AND state = 'idle in transaction' AND pid <> pg_backend_pid()",
+      )
+      exportPid = active.rows[0]?.pid
+      if (!exportPid) await delay(20)
+    }
+    expect(exportPid).toBeTypeOf('number')
+    // Only the current isolated fixture's checked-out export connection is
+    // terminated. This exercises pg's asynchronous error path while no query
+    // is pending, as an idle-in-transaction timeout would.
+    const killed = await pool.query(
+      'SELECT pg_terminate_backend($1) AS stopped',
+      [exportPid],
+    )
+    expect(killed.rows[0].stopped).toBe(true)
+    await expect(response.text()).rejects.toThrow()
+    expect((await request(A, 'GET', getPreferences)).status).toBe(200)
+    expect(
+      (
+        await request(B, 'POST', 'sendMessage', {
+          convoId,
+          message: { text: 'after export connection error' },
+        })
+      ).status,
+    ).toBe(200)
+  }, 10_000)
 })

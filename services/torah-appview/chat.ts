@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto'
+import { once } from 'node:events'
 import express, { type Request, type Response, Router } from 'express'
+import type { PoolClient } from 'pg'
 import type { Database } from '@atproto/bsky'
 import { TID } from '@atproto/common'
 import { isValidDid, isValidTid } from '@atproto/syntax'
@@ -24,6 +26,20 @@ export async function initChatTables(pool: ChatQuery): Promise<void> {
       last_read_message_id TEXT,
       muted BOOLEAN NOT NULL DEFAULT FALSE,
       PRIMARY KEY (convo_id, did)
+    );
+
+    CREATE TABLE IF NOT EXISTS torah_appview.chat_deleted_account (
+      did TEXT PRIMARY KEY,
+      rev TEXT COLLATE "C" NOT NULL,
+      deleted_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+
+    CREATE TABLE IF NOT EXISTS torah_appview.chat_notification_preferences (
+      did TEXT PRIMARY KEY,
+      chat_include TEXT NOT NULL DEFAULT 'all' CHECK (chat_include IN ('all', 'follows')),
+      chat_push BOOLEAN NOT NULL DEFAULT TRUE,
+      request_include TEXT NOT NULL DEFAULT 'all' CHECK (request_include IN ('all', 'follows')),
+      request_push BOOLEAN NOT NULL DEFAULT TRUE
     );
 
     CREATE TABLE IF NOT EXISTS torah_appview.chat_message (
@@ -223,7 +239,8 @@ async function appendChatEvent(
        SELECT did FROM torah_appview.chat_member
        WHERE convo_id = $2 AND $3::text[] IS NULL
        UNION SELECT UNNEST($3::text[])
-     ) AS recipients`,
+     ) AS recipients
+     WHERE NOT EXISTS (SELECT 1 FROM torah_appview.chat_deleted_account account WHERE account.did = recipients.did)`,
     [rev, convoId, recipients ?? null],
   )
 }
@@ -313,7 +330,7 @@ export async function getChatLog(
 ) {
   if (cursor === undefined) {
     const latest = await pool.query<{ rev: string }>(
-      'SELECT rev FROM torah_appview.chat_event_recipient WHERE did = $1 ORDER BY rev DESC LIMIT 1',
+      'SELECT rev FROM torah_appview.chat_event_recipient WHERE did = $1 AND NOT EXISTS (SELECT 1 FROM torah_appview.chat_deleted_account WHERE did = $1) ORDER BY rev DESC LIMIT 1',
       [callerDid],
     )
     return { cursor: latest.rows[0]?.rev ?? EMPTY_CHAT_CURSOR, logs: [] }
@@ -339,6 +356,7 @@ export async function getChatLog(
      LEFT JOIN torah_appview.chat_message AS message ON message.id = event.message_id
      LEFT JOIN torah_appview.chat_message_hidden AS hidden ON hidden.message_id = message.id AND hidden.did = $1
      WHERE recipient.did = $1 AND recipient.rev > $2::text COLLATE "C"
+       AND NOT EXISTS (SELECT 1 FROM torah_appview.chat_deleted_account WHERE did = $1)
        AND (event.kind = 'logLeaveConvo' OR EXISTS (
          SELECT 1 FROM torah_appview.chat_member AS member
          WHERE member.convo_id = event.convo_id AND member.did = $1
@@ -508,7 +526,7 @@ async function assertMembership(
       query: (sql: string, params: unknown[]) => Promise<{ rows: unknown[] }>
     }
   ).query(
-    'SELECT 1 FROM torah_appview.chat_member WHERE convo_id = $1 AND did = $2',
+    'SELECT 1 FROM torah_appview.chat_member WHERE convo_id = $1 AND did = $2 AND NOT EXISTS (SELECT 1 FROM torah_appview.chat_deleted_account WHERE did = $2)',
     [convoId, callerDid],
   )
   if (res.rows.length === 0) {
@@ -518,17 +536,18 @@ async function assertMembership(
 
 async function getMemberProfile(pool: any, did: string) {
   const res = await pool.query(
-    'SELECT did, handle, "takedownRef", "upstreamStatus" FROM torah_appview.actor WHERE did = $1',
+    'SELECT did, handle, "takedownRef", "upstreamStatus", EXISTS (SELECT 1 FROM torah_appview.chat_deleted_account WHERE did = $1) AS chat_deleted FROM torah_appview.actor WHERE did = $1',
     [did],
   )
   const row = res.rows[0]
   return {
     did,
-    handle: row?.handle || 'handle.invalid',
-    displayName: row?.handle || did,
+    handle: (!row?.chat_deleted && row?.handle) || 'handle.invalid',
+    displayName: (!row?.chat_deleted && row?.handle) || did,
     avatar: undefined,
     chatDisabled:
       !row ||
+      row.chat_deleted ||
       Boolean(row.takedownRef) ||
       (row.upstreamStatus != null && row.upstreamStatus !== 'active'),
   }
@@ -543,8 +562,8 @@ async function buildConvoView(pool: any, convoId: string, callerDid: string) {
   const convo = convoRes.rows[0]
 
   const membersRes = await pool.query(
-    'SELECT did, last_read_message_id, muted FROM torah_appview.chat_member WHERE convo_id = $1',
-    [convoId],
+    'SELECT did, last_read_message_id, muted FROM torah_appview.chat_member WHERE convo_id = $1 AND NOT EXISTS (SELECT 1 FROM torah_appview.chat_deleted_account WHERE did = $2)',
+    [convoId, callerDid],
   )
   const callerMember = membersRes.rows.find((m: any) => m.did === callerDid)
   if (!callerMember) return null
@@ -635,6 +654,7 @@ export async function getUnreadCounts(
          ON last_read.id = mine.last_read_message_id
          AND last_read.convo_id = mine.convo_id
        WHERE mine.did = $1
+         AND NOT EXISTS (SELECT 1 FROM torah_appview.chat_deleted_account WHERE did = $1)
          AND mine.muted = FALSE
          AND EXISTS (
            SELECT 1
@@ -658,6 +678,7 @@ export async function getUnreadCounts(
                JOIN torah_appview.actor AS actor ON actor.did = other.did
                WHERE other.convo_id = mine.convo_id
                  AND other.did <> $1
+                 AND NOT EXISTS (SELECT 1 FROM torah_appview.chat_deleted_account account WHERE account.did = other.did)
                  AND actor."takedownRef" IS NULL
                  AND (
                    actor."upstreamStatus" IS NULL
@@ -715,11 +736,13 @@ export async function getDirectChatPolicy(
          SELECT 1 FROM torah_appview.actor
          WHERE did = $1 AND "takedownRef" IS NULL
            AND ("upstreamStatus" IS NULL OR "upstreamStatus" = 'active')
+           AND NOT EXISTS (SELECT 1 FROM torah_appview.chat_deleted_account WHERE did = $1)
        ) AS "callerActive",
        EXISTS (
          SELECT 1 FROM torah_appview.actor
          WHERE did = $2 AND "takedownRef" IS NULL
            AND ("upstreamStatus" IS NULL OR "upstreamStatus" = 'active')
+           AND NOT EXISTS (SELECT 1 FROM torah_appview.chat_deleted_account WHERE did = $2)
        ) AS "recipientActive",
        (
          EXISTS (
@@ -877,6 +900,7 @@ async function getAcceptedConvoPage(
      LEFT JOIN torah_appview.chat_message AS last_read
        ON last_read.id = m.last_read_message_id AND last_read.convo_id = c.id
      WHERE m.did = $1
+       AND NOT EXISTS (SELECT 1 FROM torah_appview.chat_deleted_account WHERE did = $1)
        AND ($4::timestamptz IS NULL OR (c.updated_at, c.id) < ($4::timestamptz, $5::text))
        AND (NOT $6::boolean OR EXISTS (
          SELECT 1 FROM torah_appview.chat_message AS message
@@ -947,6 +971,7 @@ async function getMessagePage(
      FROM torah_appview.chat_message AS message
      WHERE convo_id = $1 AND deleted = FALSE
        AND NOT EXISTS (SELECT 1 FROM torah_appview.chat_message_hidden hidden WHERE hidden.message_id = message.id AND hidden.did = $5)
+       AND NOT EXISTS (SELECT 1 FROM torah_appview.chat_deleted_account WHERE did = $5)
        AND ($3::timestamptz IS NULL OR (sent_at, id) < ($3::timestamptz, $4::text))
        AND ($6::text IS NULL OR rev COLLATE "C" < $6::text COLLATE "C")
        AND EXISTS (
@@ -1017,13 +1042,16 @@ async function getMemberPage(
     did: string
     handle: string | null
     actor_exists: boolean
+    chat_deleted: boolean
     takedownRef: string | null
     upstreamStatus: string | null
   }>(
-    `SELECT member.did, actor.handle, actor.did IS NOT NULL AS actor_exists, actor."takedownRef", actor."upstreamStatus"
+    `SELECT member.did, actor.handle, actor.did IS NOT NULL AS actor_exists, actor."takedownRef", actor."upstreamStatus",
+            EXISTS (SELECT 1 FROM torah_appview.chat_deleted_account account WHERE account.did = member.did) AS chat_deleted
      FROM torah_appview.chat_member member LEFT JOIN torah_appview.actor actor ON actor.did = member.did
      WHERE member.convo_id = $1 AND ($3::text IS NULL OR member.did COLLATE "C" > $3::text COLLATE "C")
        AND EXISTS (SELECT 1 FROM torah_appview.chat_member mine WHERE mine.convo_id = $1 AND mine.did = $2)
+       AND NOT EXISTS (SELECT 1 FROM torah_appview.chat_deleted_account WHERE did = $2)
      ORDER BY member.did COLLATE "C" LIMIT $4`,
     [convoId, callerDid, after ?? null, limit + 1],
   )
@@ -1032,10 +1060,11 @@ async function getMemberPage(
   return {
     members: page.map((row) => ({
       did: row.did,
-      handle: row.handle || 'handle.invalid',
-      displayName: row.handle || row.did,
+      handle: (!row.chat_deleted && row.handle) || 'handle.invalid',
+      displayName: (!row.chat_deleted && row.handle) || row.did,
       chatDisabled:
         !row.actor_exists ||
+        row.chat_deleted ||
         Boolean(row.takedownRef) ||
         (row.upstreamStatus !== null && row.upstreamStatus !== 'active'),
     })),
@@ -1103,6 +1132,7 @@ async function updateAllRead(
   transaction: ChatQuery,
   callerDid: string,
 ): Promise<number> {
+  await assertChatAccountEnabled(transaction, callerDid)
   const unread = await transaction.query<{
     convo_id: string
     message_id: string
@@ -1232,6 +1262,291 @@ async function changeReaction(
   return messageView(message)
 }
 
+async function assertChatAccountEnabled(pool: ChatQuery, did: string) {
+  const deleted = await pool.query(
+    'SELECT 1 FROM torah_appview.chat_deleted_account WHERE did = $1',
+    [did],
+  )
+  if (deleted.rows.length) {
+    throw new ChatForbiddenError('This chat account has been deleted')
+  }
+}
+
+type ChatPreference = { include: 'all' | 'follows'; push: boolean }
+type ChatPreferences = { chat: ChatPreference; chatRequest: ChatPreference }
+
+function preferenceInput(value: unknown): ChatPreference | undefined {
+  if (value === undefined) return
+  if (
+    !value ||
+    typeof value !== 'object' ||
+    Array.isArray(value) ||
+    !('include' in value) ||
+    (value.include !== 'all' && value.include !== 'follows') ||
+    !('push' in value) ||
+    typeof value.push !== 'boolean'
+  ) {
+    throw new ChatInputError(
+      'Preferences require include (all or follows) and push (boolean)',
+    )
+  }
+  return { include: value.include, push: value.push }
+}
+
+async function getChatPreferences(
+  pool: ChatQuery,
+  did: string,
+): Promise<ChatPreferences> {
+  const result = await pool.query<{
+    chat_include: ChatPreference['include']
+    chat_push: boolean
+    request_include: ChatPreference['include']
+    request_push: boolean
+  }>(
+    'SELECT chat_include, chat_push, request_include, request_push FROM torah_appview.chat_notification_preferences WHERE did = $1',
+    [did],
+  )
+  const row = result.rows[0]
+  return {
+    chat: { include: row?.chat_include ?? 'all', push: row?.chat_push ?? true },
+    chatRequest: {
+      include: row?.request_include ?? 'all',
+      push: row?.request_push ?? true,
+    },
+  }
+}
+
+async function putChatPreferences(
+  transaction: ChatQuery,
+  did: string,
+  chat?: ChatPreference,
+  chatRequest?: ChatPreference,
+): Promise<ChatPreferences> {
+  await assertChatAccountEnabled(transaction, did)
+  if (chat || chatRequest) {
+    await transaction.query(
+      `INSERT INTO torah_appview.chat_notification_preferences AS preferences
+       (did, chat_include, chat_push, request_include, request_push)
+       VALUES ($1, COALESCE($2, 'all'), COALESCE($3, TRUE), COALESCE($4, 'all'), COALESCE($5, TRUE))
+       ON CONFLICT (did) DO UPDATE SET
+         chat_include = COALESCE($2, preferences.chat_include),
+         chat_push = COALESCE($3, preferences.chat_push),
+         request_include = COALESCE($4, preferences.request_include),
+         request_push = COALESCE($5, preferences.request_push)`,
+      [
+        did,
+        chat?.include ?? null,
+        chat?.push ?? null,
+        chatRequest?.include ?? null,
+        chatRequest?.push ?? null,
+      ],
+    )
+  }
+  return getChatPreferences(transaction, did)
+}
+
+async function deleteChatAccount(transaction: ChatQuery, did: string) {
+  const existing = await transaction.query(
+    'SELECT 1 FROM torah_appview.chat_deleted_account WHERE did = $1',
+    [did],
+  )
+  if (existing.rows.length) return
+  const accountRev = await nextChatRevision(transaction)
+  await transaction.query(
+    'INSERT INTO torah_appview.chat_deleted_account (did, rev) VALUES ($1, $2)',
+    [did, accountRev],
+  )
+
+  for (;;) {
+    const messages = await transaction.query<{ id: string; convo_id: string }>(
+      `SELECT id, convo_id FROM torah_appview.chat_message WHERE sender_did = $1
+       AND (deleted = FALSE OR text <> '' OR facets IS NOT NULL OR embed IS NOT NULL)
+       ORDER BY id COLLATE "C" LIMIT 100`,
+      [did],
+    )
+    if (!messages.rows.length) break
+    for (const message of messages.rows) {
+      const rev = await nextChatRevision(transaction)
+      await transaction.query(
+        "UPDATE torah_appview.chat_message SET deleted = TRUE, text = '', facets = NULL, embed = NULL, rev = $2 WHERE id = $1",
+        [message.id, rev],
+      )
+      await transaction.query(
+        'DELETE FROM torah_appview.chat_reaction WHERE message_id = $1',
+        [message.id],
+      )
+      await updateConvoRevision(transaction, message.convo_id, rev)
+      await appendChatEvent(
+        transaction,
+        rev,
+        message.convo_id,
+        'logDeleteMessage',
+        message.id,
+      )
+    }
+  }
+
+  for (;;) {
+    const reactions = await transaction.query<
+      ChatReactionRow & { convo_id: string; deleted: boolean }
+    >(
+      `SELECT reaction.*, message.convo_id, message.deleted FROM torah_appview.chat_reaction reaction
+       JOIN torah_appview.chat_message message ON message.id = reaction.message_id
+       WHERE reaction.did = $1 ORDER BY reaction.message_id COLLATE "C", reaction.value COLLATE "C" LIMIT 100`,
+      [did],
+    )
+    if (!reactions.rows.length) break
+    for (const reaction of reactions.rows) {
+      await transaction.query(
+        'DELETE FROM torah_appview.chat_reaction WHERE message_id = $1 AND did = $2 AND value = $3',
+        [reaction.message_id, did, reaction.value],
+      )
+      if (reaction.deleted) continue
+      const rev = await nextChatRevision(transaction)
+      const visible = await transaction.query<{ did: string }>(
+        `SELECT did FROM torah_appview.chat_member member WHERE member.convo_id = $1
+         AND NOT EXISTS (SELECT 1 FROM torah_appview.chat_message_hidden hidden WHERE hidden.message_id = $2 AND hidden.did = member.did)`,
+        [reaction.convo_id, reaction.message_id],
+      )
+      await updateConvoRevision(transaction, reaction.convo_id, rev)
+      await appendChatEvent(
+        transaction,
+        rev,
+        reaction.convo_id,
+        'logRemoveReaction',
+        reaction.message_id,
+        visible.rows.map((member) => member.did),
+        reaction,
+      )
+    }
+  }
+
+  // Direct-conversation member references remain immutable for the peer. The
+  // disabled account cannot read them or receive new deliveries.
+  await transaction.query(
+    'DELETE FROM torah_appview.chat_event_recipient WHERE did = $1',
+    [did],
+  )
+  await transaction.query(
+    'DELETE FROM torah_appview.chat_notification_preferences WHERE did = $1',
+    [did],
+  )
+  await transaction.query(
+    'DELETE FROM torah_appview.chat_message_hidden WHERE did = $1',
+    [did],
+  )
+  await transaction.query(
+    'UPDATE torah_appview.chat_member SET last_read_message_id = NULL, muted = FALSE WHERE did = $1',
+    [did],
+  )
+}
+
+async function exportChatAccount(
+  pool: Database['pool'],
+  did: string,
+  response: Response,
+) {
+  const closed = new AbortController()
+  const onClose = () => {
+    if (!response.writableFinished) closed.abort()
+  }
+  response.on('close', onClose)
+  const signal = AbortSignal.any([closed.signal, AbortSignal.timeout(120_000)])
+  let transaction: PoolClient | undefined
+  let clientError: Error | undefined
+  const onClientError = (error: Error) => {
+    clientError = error
+    closed.abort(error)
+  }
+  let inTransaction = false
+  let records = 0
+  const write = async (record: unknown) => {
+    signal.throwIfAborted()
+    if (!response.write(JSON.stringify(record) + '\n')) {
+      await once(response, 'drain', { signal })
+    }
+    records++
+  }
+  try {
+    transaction = await pool.connect()
+    // A queued acquisition may finish after the response has already closed.
+    transaction.on('error', onClientError)
+    if (response.closed || response.destroyed) closed.abort()
+    signal.throwIfAborted()
+    // A read snapshot keeps pages consistent without taking the chat write-head
+    // lock. Every query is bounded, and response backpressure bounds buffering.
+    await transaction.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY')
+    inTransaction = true
+    await transaction.query(
+      "SET LOCAL statement_timeout = '15s'; SET LOCAL idle_in_transaction_session_timeout = '30s'",
+    )
+    await assertChatAccountEnabled(transaction, did)
+    response.setHeader('Content-Type', 'application/jsonl; charset=utf-8')
+    response.setHeader(
+      'Content-Disposition',
+      'attachment; filename="chat.jsonl"',
+    )
+    response.setHeader('Cache-Control', 'no-store')
+    await write({
+      type: 'metadata',
+      version: 1,
+      did,
+      exportedAt: new Date().toISOString(),
+    })
+    await write({
+      type: 'preferences',
+      preferences: await getChatPreferences(transaction, did),
+    })
+    let cursor: string | undefined
+    do {
+      signal.throwIfAborted()
+      const page = await getAcceptedConvoPage(
+        transaction,
+        did,
+        100,
+        undefined,
+        cursor,
+      )
+      for (const convoId of page.ids) {
+        signal.throwIfAborted()
+        const convo = await buildConvoView(transaction, convoId, did)
+        if (!convo) continue
+        await write({ type: 'conversation', convo })
+        let messageCursor: string | undefined
+        do {
+          signal.throwIfAborted()
+          const messages = await getMessagePage(
+            transaction,
+            did,
+            convoId,
+            100,
+            messageCursor,
+          )
+          for (const message of messages.messages)
+            await write({ type: 'message', convoId, message })
+          messageCursor = messages.cursor
+        } while (messageCursor)
+      }
+      cursor = page.cursor
+    } while (cursor)
+    await transaction.query('COMMIT')
+    inTransaction = false
+    await write({ type: 'complete', records })
+    response.end()
+  } finally {
+    if (transaction) {
+      if (inTransaction && !clientError) {
+        await transaction.query('ROLLBACK').catch((error: Error) => {
+          clientError = error
+        })
+      }
+      transaction.off('error', onClientError)
+      transaction.release(clientError)
+    }
+    response.off('close', onClose)
+  }
+}
+
 function directMembers(
   input: unknown,
   callerDid: string,
@@ -1257,7 +1572,8 @@ async function isChatActorActive(
   const result = await pool.query(
     `SELECT 1 FROM torah_appview.actor
      WHERE did = $1 AND "takedownRef" IS NULL
-       AND ("upstreamStatus" IS NULL OR "upstreamStatus" = 'active')`,
+       AND ("upstreamStatus" IS NULL OR "upstreamStatus" = 'active')
+       AND NOT EXISTS (SELECT 1 FROM torah_appview.chat_deleted_account WHERE did = $1)`,
     [did],
   )
   return result.rows.length > 0
@@ -1346,6 +1662,12 @@ export function createChatRouter(
       if (!isValidDid(did)) {
         throw new ChatAuthError('Chat authentication requires an actor DID')
       }
+      if (
+        req.path !== '/xrpc/chat.bsky.actor.getStatus' &&
+        req.path !== '/xrpc/chat.bsky.actor.deleteAccount'
+      ) {
+        await assertChatAccountEnabled(db.pool, did)
+      }
       res.locals.torahChatDid = did
       next()
     } catch (err: unknown) {
@@ -1358,6 +1680,8 @@ export function createChatRouter(
           error: 'AuthRequired',
           message: 'Valid service authentication is required',
         })
+      } else if (err instanceof ChatForbiddenError) {
+        res.status(403).json({ error: 'AccountDeleted', message: err.message })
       } else if (err instanceof ForbiddenError) {
         res.status(403).json({
           error: 'Forbidden',
@@ -1443,8 +1767,59 @@ export function createChatRouter(
 
   router.get(
     '/xrpc/chat.bsky.actor.exportAccountData',
-    (_req: Request, res: Response) => {
-      res.json({})
+    async (_req: Request, res: Response) => {
+      try {
+        await exportChatAccount(db.pool, getCallerDid(res), res)
+      } catch (error) {
+        if (!res.headersSent && !res.destroyed) chatError(res, error)
+        else res.destroy()
+      }
+    },
+  )
+
+  router.post('/xrpc/chat.bsky.actor.deleteAccount', async (_req, res) => {
+    try {
+      await withChatTransaction(db.pool, (transaction) =>
+        deleteChatAccount(transaction, getCallerDid(res)),
+      )
+      return res.json({})
+    } catch (error) {
+      return chatError(res, error)
+    }
+  })
+
+  router.get(
+    '/xrpc/chat.bsky.notification.getPreferences',
+    async (_req, res) => {
+      try {
+        return res.json({
+          preferences: await getChatPreferences(db.pool, getCallerDid(res)),
+        })
+      } catch (error) {
+        return chatError(res, error)
+      }
+    },
+  )
+
+  router.post(
+    '/xrpc/chat.bsky.notification.putPreferences',
+    async (req, res) => {
+      try {
+        const input: unknown = req.body ?? {}
+        if (!input || typeof input !== 'object' || Array.isArray(input)) {
+          throw new ChatInputError('Preferences must be an object')
+        }
+        const chat = preferenceInput('chat' in input ? input.chat : undefined)
+        const chatRequest = preferenceInput(
+          'chatRequest' in input ? input.chatRequest : undefined,
+        )
+        const preferences = await withChatTransaction(db.pool, (transaction) =>
+          putChatPreferences(transaction, getCallerDid(res), chat, chatRequest),
+        )
+        return res.json({ preferences })
+      } catch (error) {
+        return chatError(res, error)
+      }
     },
   )
 

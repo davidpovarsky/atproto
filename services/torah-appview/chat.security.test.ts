@@ -100,6 +100,7 @@ type QueryCall = { sql: string; params: unknown[] }
 
 type FixtureOptions = {
   active?: boolean
+  deleted?: boolean
   policy?: Partial<{
     callerActive: boolean
     recipientActive: boolean
@@ -120,7 +121,9 @@ function makePool(options: FixtureOptions = {}) {
     query(sql: string, params: unknown[] = []) {
       queries.push({ sql, params })
       let rows: Record<string, unknown>[] = []
-      if (sql.includes('SELECT rev FROM torah_appview.chat_log_head')) {
+      if (sql.startsWith('SELECT 1 FROM torah_appview.chat_deleted_account')) {
+        rows = options.deleted ? [{ deleted: 1 }] : []
+      } else if (sql.includes('SELECT rev FROM torah_appview.chat_log_head')) {
         rows = [{ rev: '3333333333333' }]
       } else if (sql.startsWith('UPDATE torah_appview.chat_log_head')) {
         rows = [{ rev: params[0] }]
@@ -138,7 +141,8 @@ function makePool(options: FixtureOptions = {}) {
           },
         ]
       } else if (sql.includes('SELECT 1 FROM torah_appview.actor')) {
-        rows = options.active === false ? [] : [{ active: 1 }]
+        rows =
+          options.active === false || options.deleted ? [] : [{ active: 1 }]
       } else if (sql.startsWith('SELECT did FROM torah_appview.chat_member')) {
         rows = params[0] === CONVO_AB ? [{ did: DID_A }, { did: DID_B }] : []
       } else if (sql.startsWith('SELECT 1 FROM torah_appview.chat_member')) {
@@ -240,6 +244,9 @@ async function startFixture(
 const chatRoutes = [
   { method: 'GET', nsid: 'chat.bsky.actor.getStatus' },
   { method: 'GET', nsid: 'chat.bsky.actor.exportAccountData' },
+  { method: 'POST', nsid: 'chat.bsky.actor.deleteAccount' },
+  { method: 'GET', nsid: 'chat.bsky.notification.getPreferences' },
+  { method: 'POST', nsid: 'chat.bsky.notification.putPreferences' },
   { method: 'GET', nsid: 'chat.bsky.actor.getActorMetadata' },
   { method: 'GET', nsid: 'chat.bsky.convo.getConvoForMembers' },
   { method: 'POST', nsid: 'chat.bsky.convo.getConvoForMembers' },
@@ -263,6 +270,28 @@ const chatRoutes = [
 ]
 
 describe('chat authentication boundary', () => {
+  it('denies a deleted chat account with otherwise valid service authentication', async () => {
+    await using fixture = await startFixture(undefined, { deleted: true })
+    const nsid = 'chat.bsky.convo.getLog'
+    const response = await fixture.request(
+      'GET',
+      `/xrpc/${nsid}`,
+      await makeToken(DID_A, nsid),
+    )
+    expect(response.status).toBe(403)
+    expect(response.body.error).toBe('AccountDeleted')
+    expect(fixture.queries).toHaveLength(1)
+    const statusNsid = 'chat.bsky.actor.getStatus'
+    expect(
+      (
+        await fixture.request(
+          'GET',
+          `/xrpc/${statusNsid}`,
+          await makeToken(DID_A, statusNsid),
+        )
+      ).body.chatDisabled,
+    ).toBe(true)
+  })
   it('requires an authentication callback at construction', () => {
     const { pool } = makePool()
     expect(() => {
@@ -511,6 +540,15 @@ it('does not classify an unrelated verifier TypeError as invalid credentials', a
   expect(fixture.queries).toHaveLength(0)
 })
 
+function expectOnlyAccountStatusQuery(queries: QueryCall[]) {
+  expect(queries).toEqual([
+    {
+      sql: 'SELECT 1 FROM torah_appview.chat_deleted_account WHERE did = $1',
+      params: [DID_A],
+    },
+  ])
+}
+
 describe('chat membership and read state', () => {
   test.each([
     { method: 'GET', nsid: 'chat.bsky.convo.getConvo' },
@@ -658,7 +696,11 @@ describe('chat membership and read state', () => {
         status: 200,
         body: { unreadAcceptedConvos: 1, unreadRequestConvos: 0 },
       })
-      expect(fixture.queries[0].params).toEqual([DID_A, expected])
+      expect(
+        fixture.queries.find(({ sql }) =>
+          sql.includes('AS "unreadAcceptedConvos"'),
+        )?.params,
+      ).toEqual([DID_A, expected])
     },
   )
 
@@ -671,7 +713,7 @@ describe('chat membership and read state', () => {
       token,
     )
     expect(response.status).toBe(400)
-    expect(fixture.queries).toHaveLength(0)
+    expectOnlyAccountStatusQuery(fixture.queries)
   })
 })
 
@@ -742,19 +784,25 @@ describe('direct chat availability and enforcement', () => {
       note: 'too many entries',
       members: Array.from({ length: 11 }, () => DID_B),
     },
-  ])('$note is rejected before a database query', async ({ members }) => {
-    await using fixture = await startFixture()
-    const query = new URLSearchParams()
-    for (const did of members) query.append('members', did)
-    const token = await makeToken(DID_A, 'chat.bsky.convo.getConvoAvailability')
-    const response = await fixture.request(
-      'GET',
-      `/xrpc/chat.bsky.convo.getConvoAvailability?${query}`,
-      token,
-    )
-    expect(response.status).toBe(400)
-    expect(fixture.queries).toHaveLength(0)
-  })
+  ])(
+    '$note is rejected before accessing conversation data',
+    async ({ members }) => {
+      await using fixture = await startFixture()
+      const query = new URLSearchParams()
+      for (const did of members) query.append('members', did)
+      const token = await makeToken(
+        DID_A,
+        'chat.bsky.convo.getConvoAvailability',
+      )
+      const response = await fixture.request(
+        'GET',
+        `/xrpc/chat.bsky.convo.getConvoAvailability?${query}`,
+        token,
+      )
+      expect(response.status).toBe(400)
+      expectOnlyAccountStatusQuery(fixture.queries)
+    },
+  )
 
   test.each(['GET', 'POST'])(
     '%s creation cannot bypass the recipient declaration',
@@ -836,7 +884,7 @@ describe('accepted-only legacy conversation lists', () => {
       token,
     )
     expect(response).toEqual({ status: 200, body: { convos: [] } })
-    expect(fixture.queries).toHaveLength(0)
+    expectOnlyAccountStatusQuery(fixture.queries)
   })
 
   test.each(['', '?status=accepted'])(
@@ -863,7 +911,7 @@ describe('accepted-only legacy conversation lists', () => {
     '?limit=101',
     '?limit=not-a-number',
   ])(
-    'invalid list query %s is rejected before database access',
+    'invalid list query %s is rejected before accessing conversation data',
     async (query) => {
       await using fixture = await startFixture()
       const token = await makeToken(DID_A, 'chat.bsky.convo.listConvos')
@@ -873,7 +921,7 @@ describe('accepted-only legacy conversation lists', () => {
         token,
       )
       expect(response.status).toBe(400)
-      expect(fixture.queries).toHaveLength(0)
+      expectOnlyAccountStatusQuery(fixture.queries)
     },
   )
   test.each(['direct', 'group'] as const)(
@@ -887,14 +935,11 @@ describe('accepted-only legacy conversation lists', () => {
         token,
       )
       expect(response.status).toBe(200)
-      expect(fixture.queries[0].params).toEqual([
-        DID_A,
-        11,
-        kind,
-        null,
-        null,
-        false,
-      ])
+      expect(
+        fixture.queries.find(({ sql }) =>
+          sql.includes('FROM torah_appview.chat_convo c'),
+        )?.params,
+      ).toEqual([DID_A, 11, kind, null, null, false])
     },
   )
 })

@@ -197,9 +197,67 @@ New direct pairs use a full SHA256 identifier of the sorted, JSON-encoded DIDs;
 legacy conversation IDs are reused. Conversation and membership creation are
 atomic with their begin event inside the chat mutation transaction. The existing
 primary key also prevents duplicate pairs. Identifiers do not grant access: every conversation access
-still requires verified membership. Request-list queries return an empty list
-because the legacy tables contain accepted memberships only. Direct/group list
-filters use actual membership counts, so direct-only clients do not receive groups.
+still requires verified membership. `listConvos(status=request)` returns an empty
+list because the legacy tables contain accepted memberships only; the dedicated
+`listConvoRequests` and acceptance lifecycle remain unimplemented. Direct/group
+list filters use actual membership counts, so direct-only clients do not receive
+groups.
+
+## Chat account deletion and export
+
+`chat.bsky.actor.deleteAccount` applies to the verified caller only. One chat
+transaction records the disabled account, erases every authored message's text,
+facets and embed, removes its reactions, and records the peer-facing tombstone
+and reaction-removal events. It also removes the actor's delivery inbox,
+notification preferences and hidden-message markers and clears private read and
+mute state. A failed delivery rolls the complete operation back.
+
+The minimal disabled-account marker and conversation member references remain.
+Direct conversation membership is immutable in the Lexicon, and peers keep their
+own message history. The deleted actor cannot access that history or write new
+chat state. Its member profile becomes unavailable, it receives no subsequent
+event deliveries, and peers cannot send new direct messages to it. Status and
+idempotent deletion retry remain available so the app can finish its separate
+PDS account-deletion request. This endpoint does not delete the PDS account or
+recall copies already downloaded by clients. A failed later PDS deletion does
+not reverse chat erasure.
+
+`exportAccountData` returns actual UTF-8 `application/jsonl` bytes with no-store
+cache headers. Format version 1 contains a metadata line identifying the caller,
+the caller's preferences, one conversation line per current membership, message
+lines with their conversation IDs, and a final completion line counting preceding
+records. Message and conversation views follow the pinned Lexicons. Hidden,
+globally deleted, left-conversation and unrelated-conversation content is omitted;
+other members' private preference/read/mute state is not exported.
+
+Export uses a repeatable-read, read-only snapshot and pages at most 100
+conversations or messages at a time. It respects response backpressure and does
+not hold the chat mutation-head lock. Disconnects and the two-minute export
+deadline close the read transaction; individual statements and idle transactions
+also have bounded timeouts. Connections acquired after a disconnect are released
+immediately, and an asynchronous database connection failure aborts the stream
+and discards that connection. An interrupted stream has no completion record and
+must be retried. The snapshot represents content visible when export began;
+subsequent writes do not change its pages.
+
+Account tombstones, private-deletion markers and their guards must survive any
+rollback or restore. Running older code that ignores them, or restoring an older
+database without reconciling later deletions, can expose removed content again.
+
+## Chat notification preferences
+
+The authenticated `chat.bsky.notification.getPreferences` and `putPreferences`
+methods persist separate `chat` and `chatRequest` preferences for the caller.
+Each contains `include` (`all` or `follows`) and a boolean `push`. Unset preferences
+default to `all`/`true`; omitted categories in an update retain their current
+values. Concurrent partial updates are serialized with account deletion, so a
+late settings write cannot recreate deleted account state.
+
+These methods implement durable settings storage. The service still has no chat
+push-delivery worker, so saving a preference is not proof of APNs/web push delivery
+or enforcement by a downstream delivery service. That integration remains a
+separate acceptance gate. Incoming-message permissions remain the separately
+indexed `chat.bsky.actor.declaration` record written to the user's PDS.
 
 ## Verification
 
@@ -232,6 +290,12 @@ deletion across every chat read path, replay of a reaction after deletion,
 idempotent and bounded per-actor reactions, legacy history cursors, block and
 incoming-message policy, transaction rollback and upgrade of the previous event
 schema. Returned views are checked against the pinned upstream Lexicons.
+
+The account cases check actor-only erasure, peer preservation, deletion rollback
+and retry, preference merge/privacy and concurrent deletion. Export cases check
+real JSONL bytes, hidden/left/unrelated content exclusion, a 6,000-message snapshot
+while new messages commit, and cleanup after cancellation, an acquisition delayed
+past disconnect, and a real PostgreSQL connection failure during backpressure.
 
 The runtime suite needs a third empty loopback database. It runs the actual
 AppView and bsync migrations, starts the compiled service on ephemeral ports,
