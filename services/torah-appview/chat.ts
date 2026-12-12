@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import express, { type Request, type Response, Router } from 'express'
 import type { PoolClient } from 'pg'
+import { type $Typed, type ChatBskyConvoDefs, lexicons } from '@atproto/api'
 import type { Database } from '@atproto/bsky'
 import { TID } from '@atproto/common'
 import { isValidDid, isValidTid } from '@atproto/syntax'
@@ -57,6 +58,18 @@ export async function initChatTables(pool: ChatQuery): Promise<void> {
       sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       deleted BOOLEAN NOT NULL DEFAULT FALSE
     );
+
+    ALTER TABLE torah_appview.chat_message ADD COLUMN IF NOT EXISTS reply_to_message_id TEXT;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_message_convo_id ON torah_appview.chat_message(id, convo_id);
+    DO $$ BEGIN
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conrelid = 'torah_appview.chat_message'::regclass
+          AND conname = 'chat_message_reply_same_convo'
+      ) THEN
+        ALTER TABLE torah_appview.chat_message ADD CONSTRAINT chat_message_reply_same_convo
+          FOREIGN KEY (reply_to_message_id, convo_id) REFERENCES torah_appview.chat_message(id, convo_id);
+      END IF;
+    END $$;
 
     CREATE INDEX IF NOT EXISTS idx_chat_message_convo ON torah_appview.chat_message(convo_id, sent_at DESC);
     CREATE INDEX IF NOT EXISTS idx_chat_member_did ON torah_appview.chat_member(did);
@@ -277,6 +290,10 @@ async function updateConvoRevision(
   )
 }
 
+type PresentedMessage =
+  | $Typed<ChatBskyConvoDefs.MessageView>
+  | $Typed<ChatBskyConvoDefs.DeletedMessageView>
+
 type ChatMessageRow = {
   id: string
   rev: string
@@ -287,6 +304,8 @@ type ChatMessageRow = {
   sent_at: Date
   deleted?: boolean
   reactions?: ChatReactionView[]
+  reply_to_message_id?: string | null
+  reply_view?: PresentedMessage
 }
 
 function reactionView(reaction: ChatReactionRow): ChatReactionView {
@@ -323,7 +342,47 @@ async function hydrateReactions(
     if (!message.deleted) message.reactions = reactions.get(message.id) ?? []
 }
 
-function messageView(message: ChatMessageRow) {
+/** Hydrate one reply level using current caller visibility, never a copied body. */
+async function hydrateMessageViews(
+  pool: ChatQuery,
+  callerDid: string,
+  messages: ChatMessageRow[],
+): Promise<void> {
+  const parents = [
+    ...new Set(
+      messages
+        .filter(
+          (message) =>
+            message.id && !message.deleted && message.reply_to_message_id,
+        )
+        .map((message) => message.id),
+    ),
+  ]
+  const targets =
+    parents.length === 0
+      ? []
+      : (
+          await pool.query<ChatMessageRow & { parent_id: string }>(
+            `SELECT parent.id AS parent_id, target.id, COALESCE(hidden.rev, target.rev) AS rev,
+            target.sender_did, target.text, target.facets, target.embed, target.sent_at,
+            (target.deleted OR hidden.message_id IS NOT NULL) AS deleted
+     FROM torah_appview.chat_message parent
+     JOIN torah_appview.chat_message target ON target.id = parent.reply_to_message_id AND target.convo_id = parent.convo_id
+     LEFT JOIN torah_appview.chat_message_hidden hidden ON hidden.message_id = target.id AND hidden.did = $2
+     WHERE parent.id = ANY($1::text[])
+       AND EXISTS (SELECT 1 FROM torah_appview.chat_member member WHERE member.convo_id = parent.convo_id AND member.did = $2)
+       AND NOT EXISTS (SELECT 1 FROM torah_appview.chat_deleted_account WHERE did = $2)`,
+            [parents, callerDid],
+          )
+        ).rows
+  await hydrateReactions(pool, [...messages, ...targets])
+  const byParent = new Map(
+    targets.map((target) => [target.parent_id, messageView(target)]),
+  )
+  for (const message of messages) message.reply_view = byParent.get(message.id)
+}
+
+function messageView(message: ChatMessageRow): PresentedMessage {
   const common = {
     id: message.id,
     rev: message.rev,
@@ -336,8 +395,11 @@ function messageView(message: ChatMessageRow) {
         $type: 'chat.bsky.convo.defs#messageView',
         ...common,
         text: message.text,
-        facets: message.facets || undefined,
-        embed: message.embed || undefined,
+        facets: (message.facets ||
+          undefined) as ChatBskyConvoDefs.MessageView['facets'],
+        embed: (message.embed ||
+          undefined) as ChatBskyConvoDefs.MessageView['embed'],
+        replyTo: message.reply_view,
         reactions: message.reactions,
       }
 }
@@ -368,7 +430,7 @@ export async function getChatLog(
   >(
     `SELECT event.rev AS log_rev, event.convo_id, event.kind,
             message.id, COALESCE(hidden.rev, message.rev) AS rev, message.sender_did, message.text,
-            message.facets, message.embed, message.sent_at,
+            message.facets, message.embed, message.reply_to_message_id, message.sent_at,
             (message.deleted OR hidden.message_id IS NOT NULL) AS deleted,
             event.reaction_value, event.reaction_did, event.reaction_created_at
      FROM torah_appview.chat_event_recipient AS recipient
@@ -384,7 +446,7 @@ export async function getChatLog(
      ORDER BY recipient.rev ASC LIMIT $3`,
     [callerDid, cursor, LOG_PAGE_SIZE],
   )
-  await hydrateReactions(pool, result.rows)
+  await hydrateMessageViews(pool, callerDid, result.rows)
   const logs = result.rows.map((row) => ({
     $type: `chat.bsky.convo.defs#${row.kind}`,
     rev: row.log_rev,
@@ -593,7 +655,7 @@ async function buildConvoView(pool: any, convoId: string, callerDid: string) {
   )
 
   const lastMsgRes = await pool.query(
-    'SELECT id, rev, sender_did, text, facets, embed, sent_at FROM torah_appview.chat_message AS message WHERE convo_id = $1 AND deleted = false AND NOT EXISTS (SELECT 1 FROM torah_appview.chat_message_hidden hidden WHERE hidden.message_id = message.id AND hidden.did = $2) ORDER BY sent_at DESC, id DESC LIMIT 1',
+    'SELECT id, rev, sender_did, text, facets, embed, reply_to_message_id, sent_at FROM torah_appview.chat_message AS message WHERE convo_id = $1 AND deleted = false AND NOT EXISTS (SELECT 1 FROM torah_appview.chat_message_hidden hidden WHERE hidden.message_id = message.id AND hidden.did = $2) ORDER BY sent_at DESC, id DESC LIMIT 1',
     [convoId, callerDid],
   )
   const lastMsg = lastMsgRes.rows[0]
@@ -628,7 +690,7 @@ async function buildConvoView(pool: any, convoId: string, callerDid: string) {
     }
   }
 
-  if (lastMsg) await hydrateReactions(pool, [lastMsg])
+  if (lastMsg) await hydrateMessageViews(pool, callerDid, [lastMsg])
   const lastMessageView = lastMsg ? messageView(lastMsg) : undefined
 
   const kind =
@@ -1015,7 +1077,7 @@ async function getMessagePage(
       throw new ChatInputError('Invalid page cursor')
   }
   const result = await pool.query<ChatMessageRow & { cursor_at: string }>(
-    `SELECT id, rev, sender_did, text, facets, embed, sent_at,
+    `SELECT id, rev, sender_did, text, facets, embed, reply_to_message_id, sent_at,
             to_char(sent_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_at
      FROM torah_appview.chat_message AS message
      WHERE convo_id = $1 AND deleted = FALSE
@@ -1038,7 +1100,7 @@ async function getMessagePage(
   )
   const page = result.rows.slice(0, limit)
   const last = page.at(-1)
-  await hydrateReactions(pool, page)
+  await hydrateMessageViews(pool, callerDid, page)
   return {
     messages: page.map(messageView),
     cursor:
@@ -1333,7 +1395,7 @@ async function changeReaction(
     )
   }
   // @NOTE Keep the original message revision/order for legacy history cursors.
-  await hydrateReactions(transaction, [message])
+  await hydrateMessageViews(transaction, callerDid, [message])
   return messageView(message)
 }
 
@@ -1443,7 +1505,7 @@ async function deleteChatAccount(transaction: ChatQuery, did: string) {
     for (const message of messages.rows) {
       const rev = await nextChatRevision(transaction)
       await transaction.query(
-        "UPDATE torah_appview.chat_message SET deleted = TRUE, text = '', facets = NULL, embed = NULL, rev = $2 WHERE id = $1",
+        "UPDATE torah_appview.chat_message SET deleted = TRUE, text = '', facets = NULL, embed = NULL, reply_to_message_id = NULL, rev = $2 WHERE id = $1",
         [message.id, rev],
       )
       await transaction.query(
@@ -1683,7 +1745,15 @@ async function assertCanSend(
   }
 }
 
-type ChatMessageInput = { text: string; facets?: unknown; embed?: unknown }
+type ChatMessageInput = ChatBskyConvoDefs.MessageInput
+
+function validateMessageBody(nsid: string, body: unknown): void {
+  try {
+    lexicons.assertValidXrpcInput(nsid, body)
+  } catch {
+    throw new ChatInputError('Invalid message input')
+  }
+}
 
 async function saveMessage(
   transaction: ChatQuery,
@@ -1691,13 +1761,27 @@ async function saveMessage(
   convoId: string,
   message: ChatMessageInput,
 ) {
+  const replyId = message.replyTo?.messageId
+  if (replyId !== undefined) {
+    const target = await transaction.query(
+      `SELECT 1 FROM torah_appview.chat_message message
+       WHERE message.id = $1 AND message.convo_id = $2
+         AND NOT EXISTS (SELECT 1 FROM torah_appview.chat_message_hidden hidden WHERE hidden.message_id = message.id AND hidden.did = $3)`,
+      [replyId, convoId, callerDid],
+    )
+    if (!target.rows.length)
+      throw new ChatOperationError(
+        'ReplyTargetNotFound',
+        'Reply target is unavailable in this conversation',
+      )
+  }
   await acceptConvo(transaction, callerDid, convoId)
   const rev = await nextChatRevision(transaction)
   const id = `m_${rev}`
   const now = new Date()
   await transaction.query(
-    `INSERT INTO torah_appview.chat_message (id, convo_id, sender_did, rev, text, facets, embed, sent_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+    `INSERT INTO torah_appview.chat_message (id, convo_id, sender_did, rev, text, facets, embed, sent_at, reply_to_message_id)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
     [
       id,
       convoId,
@@ -1707,11 +1791,12 @@ async function saveMessage(
       message.facets ? JSON.stringify(message.facets) : null,
       message.embed ? JSON.stringify(message.embed) : null,
       now,
+      replyId ?? null,
     ],
   )
   await updateConvoRevision(transaction, convoId, rev, now)
   await appendChatEvent(transaction, rev, convoId, 'logCreateMessage', id)
-  return messageView({
+  const saved: ChatMessageRow = {
     id,
     rev,
     sender_did: callerDid,
@@ -1719,7 +1804,10 @@ async function saveMessage(
     facets: message.facets,
     embed: message.embed,
     sent_at: now,
-  })
+    reply_to_message_id: replyId,
+  }
+  await hydrateMessageViews(transaction, callerDid, [saved])
+  return messageView(saved)
 }
 
 /** Create the chat router with mandatory verified service authentication. */
@@ -2116,6 +2204,7 @@ export function createChatRouter(
   router.post('/xrpc/chat.bsky.convo.sendMessage', async (req, res) => {
     try {
       const callerDid = getCallerDid(res)
+      validateMessageBody('chat.bsky.convo.sendMessage', req.body)
       const { convoId, message } = req.body || {}
       if (
         typeof convoId !== 'string' ||
@@ -2138,6 +2227,7 @@ export function createChatRouter(
   router.post('/xrpc/chat.bsky.convo.sendMessageBatch', async (req, res) => {
     try {
       const callerDid = getCallerDid(res)
+      validateMessageBody('chat.bsky.convo.sendMessageBatch', req.body)
       const items: Array<{ convoId: string; message: ChatMessageInput }> =
         req.body?.items || []
       if (

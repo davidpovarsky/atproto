@@ -180,6 +180,31 @@ conversation or another actor's private event is not a valid history cursor.
 different actor or conversation. Member profiles reflect the indexed actor's
 handle and availability; the method does not enable group creation.
 
+## Replies to messages
+
+Message inputs are validated against the pinned upstream Lexicons, including
+text/grapheme limits, facet structure and reply-reference shape. A reply stores
+only its target message ID. Both the mutation check and a composite PostgreSQL
+foreign key require the target to belong to the same conversation. Missing,
+cross-conversation and caller-hidden targets return `ReplyTargetNotFound` before
+any acceptance, message or delivery can commit. A later invalid batch item rolls
+back earlier replies and request transitions in that batch.
+
+Send responses, history, last-message views, durable events, reaction responses
+and account exports hydrate exactly one reply level for the current viewer.
+The target's own reply is never nested again. Hiding a target for one actor turns
+that actor's nested view into a tombstone without changing the peer's view.
+Globally deleted targets and deleted-account messages likewise yield tombstones,
+without text, facets, embed, reactions or another reply. Account erasure also
+clears reply pointers on the erased actor's own authored messages.
+
+Startup adds the nullable reference, its same-conversation constraint and the
+supporting unique index without synthesizing replies for old messages. No copied
+quote body is stored, so later read/replay cannot resurrect removed target text.
+An older runtime drops reply presentation and validation; a feature-preserving
+rollback must retain these rules together with the existing request/deletion
+privacy guards. Shared-post embed view hydration is a separate remaining gate.
+
 ## Direct conversation availability
 
 `getConvoAvailability` only reads existing data. It returns an existing direct
@@ -325,6 +350,10 @@ The request cases check empty-pair privacy, first-send and explicit acceptance,
 private events, independently capped inbox counts, status-specific bulk reads,
 scoped/legacy cursors, migration, decline/re-invitation, export and transaction
 rollback. Existing pre-migration regression fixtures remain accepted explicitly.
+
+The reply cases check one-level hydration across all read/return paths, actor-only
+visibility, account/global deletion, same-conversation database constraints,
+pinned input validation, failed batches, migration and separate-process replay.
 
 The account cases check actor-only erasure, peer preservation, deletion rollback
 and retry, preference merge/privacy and concurrent deletion. Export cases check

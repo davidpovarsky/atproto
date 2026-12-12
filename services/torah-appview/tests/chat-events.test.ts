@@ -2441,3 +2441,401 @@ describe('direct conversation request lifecycle', () => {
     ).toEqual([])
   })
 })
+
+describe('private same-conversation message replies', () => {
+  async function reply(
+    did: string,
+    convoId: string,
+    messageId: string,
+    text = 'תשובה Hebrew reply',
+  ) {
+    const result = await request(did, 'POST', 'sendMessage', {
+      convoId,
+      message: { text, replyTo: { messageId } },
+    })
+    expect(result.status).toBe(200)
+    lexicons.assertValidXrpcOutput('chat.bsky.convo.sendMessage', result.body)
+    return result.body
+  }
+
+  it('persists only the reply reference and hydrates it across send, history, replay, last-message, reaction and export views', async () => {
+    const convoId = await createConvo()
+    const original = await send(convoId, 'מקור עברי English')
+    await request(B, 'POST', 'addReaction', {
+      convoId,
+      messageId: original.id,
+      value: '👍',
+    })
+    const response = await reply(B, convoId, original.id)
+    expect(response.replyTo).toMatchObject({
+      id: original.id,
+      text: original.text,
+      sender: { did: A },
+      reactions: [{ value: '👍', sender: { did: B } }],
+    })
+    const stored = (
+      await pool.query(
+        'SELECT reply_to_message_id, text FROM torah_appview.chat_message WHERE id = $1',
+        [response.id],
+      )
+    ).rows[0]
+    expect(stored).toEqual({
+      reply_to_message_id: original.id,
+      text: response.text,
+    })
+    const history = await request(A, 'GET', 'getMessages', undefined, {
+      convoId,
+      limit: '1',
+    })
+    expect(history.body.messages[0].replyTo).toEqual(response.replyTo)
+    const log = await readLog(A, original.rev)
+    expect(
+      log.logs.find(
+        (event: { message?: { id: string } }) =>
+          event.message?.id === response.id,
+      ).message.replyTo,
+    ).toEqual(response.replyTo)
+    const convo = await request(A, 'GET', 'getConvo', undefined, { convoId })
+    expect(convo.body.convo.lastMessage.replyTo).toEqual(response.replyTo)
+    const reaction = await request(A, 'POST', 'addReaction', {
+      convoId,
+      messageId: response.id,
+      value: '🎉',
+    })
+    expect(reaction.status).toBe(200)
+    expect(reaction.body.message.replyTo).toEqual(response.replyTo)
+    const exported = await fetch(
+      new URL('/xrpc/chat.bsky.actor.exportAccountData', baseUrl),
+      { headers: { 'x-fixture-actor': A } },
+    )
+    const records = (await exported.text())
+      .trimEnd()
+      .split('\n')
+      .map((line) => JSON.parse(line))
+    expect(
+      records.find(
+        (record) =>
+          record.type === 'message' && record.message.id === response.id,
+      ).message.replyTo,
+    ).toEqual(response.replyTo)
+  })
+
+  it('hydrates exactly one level even when the target is itself a reply', async () => {
+    const convoId = await createConvo()
+    const original = await send(convoId, 'root message')
+    const middle = await reply(B, convoId, original.id, 'middle reply')
+    expect(middle.replyTo.id).toBe(original.id)
+    const last = await reply(A, convoId, middle.id, 'last reply')
+    expect(last.replyTo).toMatchObject({ id: middle.id, text: 'middle reply' })
+    expect(last.replyTo).not.toHaveProperty('replyTo')
+    const history = await request(B, 'GET', 'getMessages', undefined, {
+      convoId,
+    })
+    const lastView = history.body.messages.find(
+      (message: { id: string }) => message.id === last.id,
+    )
+    expect(lastView.replyTo.id).toBe(middle.id)
+    expect(lastView.replyTo).not.toHaveProperty('replyTo')
+    lexicons.assertValidXrpcOutput('chat.bsky.convo.getMessages', history.body)
+  })
+
+  it('tombstones an actor-hidden target across every nested read without changing the peer view', async () => {
+    const convoId = await createConvo()
+    const original = await send(convoId, 'only actor-hidden target body')
+    const response = await reply(B, convoId, original.id, 'visible reply body')
+    const cursor = (await readLog(B)).cursor
+    const hidden = await request(B, 'POST', 'deleteMessageForSelf', {
+      convoId,
+      messageId: original.id,
+    })
+    expect(hidden.status).toBe(200)
+    const ownHistory = await request(B, 'GET', 'getMessages', undefined, {
+      convoId,
+    })
+    const nested = ownHistory.body.messages[0].replyTo
+    expect(nested).toEqual(hidden.body)
+    for (const field of ['text', 'facets', 'embed', 'reactions', 'replyTo'])
+      expect(nested).not.toHaveProperty(field)
+    const ownConvo = await request(B, 'GET', 'getConvo', undefined, { convoId })
+    expect(ownConvo.body.convo.lastMessage.replyTo).toEqual(nested)
+    const replay = await readLog(B, original.rev)
+    expect(
+      replay.logs.find(
+        (event: { message?: { id: string } }) =>
+          event.message?.id === response.id,
+      ).message.replyTo,
+    ).toEqual(nested)
+    lexicons.assertValidXrpcOutput('chat.bsky.convo.getLog', replay)
+    const changed = await request(B, 'POST', 'addReaction', {
+      convoId,
+      messageId: response.id,
+      value: '👍',
+    })
+    expect(changed.body.message.replyTo).toEqual(nested)
+    const exportResponse = await fetch(
+      new URL('/xrpc/chat.bsky.actor.exportAccountData', baseUrl),
+      { headers: { 'x-fixture-actor': B } },
+    )
+    expect(await exportResponse.text()).not.toContain(original.text)
+    const peerHistory = await request(A, 'GET', 'getMessages', undefined, {
+      convoId,
+    })
+    expect(
+      peerHistory.body.messages.find(
+        (message: { id: string }) => message.id === response.id,
+      ).replyTo.text,
+    ).toBe(original.text)
+    const denied = await request(B, 'POST', 'sendMessage', {
+      convoId,
+      message: {
+        text: 'cannot re-quote hidden target',
+        replyTo: { messageId: original.id },
+      },
+    })
+    expect(denied).toMatchObject({
+      status: 400,
+      body: { error: 'ReplyTargetNotFound' },
+    })
+    expect(
+      (await readLog(B, cursor)).logs.filter((event: { $type: string }) =>
+        event.$type.endsWith('#logCreateMessage'),
+      ),
+    ).toEqual([])
+  })
+
+  it('retains only a tombstone when a globally deleted target is referenced', async () => {
+    const convoId = await createConvo()
+    const original = await send(convoId, 'globally removed target')
+    const response = await reply(B, convoId, original.id)
+    await pool.query(
+      'UPDATE torah_appview.chat_message SET deleted = TRUE WHERE id = $1',
+      [original.id],
+    )
+    for (const actor of [A, B]) {
+      const history = await request(actor, 'GET', 'getMessages', undefined, {
+        convoId,
+      })
+      const nested = history.body.messages.find(
+        (message: { id: string }) => message.id === response.id,
+      ).replyTo
+      expect(nested).toMatchObject({
+        $type: 'chat.bsky.convo.defs#deletedMessageView',
+        id: original.id,
+      })
+      expect(JSON.stringify(history.body)).not.toContain(original.text)
+      lexicons.assertValidXrpcOutput(
+        'chat.bsky.convo.getMessages',
+        history.body,
+      )
+    }
+  })
+
+  it('erases authored reply pointers on account deletion and tombstones targets inside surviving peer replies', async () => {
+    const convoId = await createConvo()
+    const original = await send(convoId, 'erased authored target')
+    const peer = await reply(B, convoId, original.id, 'surviving peer reply')
+    const ownReply = await reply(A, convoId, peer.id, 'erased authored reply')
+    expect(
+      (await request(A, 'POST', 'chat.bsky.actor.deleteAccount', {})).status,
+    ).toBe(200)
+    const authored = (
+      await pool.query(
+        'SELECT text, reply_to_message_id FROM torah_appview.chat_message WHERE id = $1',
+        [ownReply.id],
+      )
+    ).rows[0]
+    expect(authored).toEqual({ text: '', reply_to_message_id: null })
+    const history = await request(B, 'GET', 'getMessages', undefined, {
+      convoId,
+    })
+    expect(history.body.messages).toHaveLength(1)
+    expect(history.body.messages[0]).toMatchObject({
+      id: peer.id,
+      text: peer.text,
+      replyTo: {
+        $type: 'chat.bsky.convo.defs#deletedMessageView',
+        id: original.id,
+      },
+    })
+    const replay = await readLog(B, original.rev)
+    expect(JSON.stringify(replay)).not.toContain(original.text)
+    expect(JSON.stringify(replay)).not.toContain(ownReply.text)
+    lexicons.assertValidXrpcOutput('chat.bsky.convo.getLog', replay)
+  })
+
+  it('rejects missing and cross-conversation targets without accepting a request or writing an event', async () => {
+    const ab = await createConvo()
+    const original = await send(ab)
+    const ac = await createConvo(A, C, false)
+    const head = (
+      await pool.query('SELECT rev FROM torah_appview.chat_log_head')
+    ).rows
+    for (const target of [original.id, 'missing-target']) {
+      const result = await request(A, 'POST', 'sendMessage', {
+        convoId: ac,
+        message: { text: 'wrong target', replyTo: { messageId: target } },
+      })
+      expect(result).toMatchObject({
+        status: 400,
+        body: { error: 'ReplyTargetNotFound' },
+      })
+    }
+    expect(
+      (await pool.query('SELECT rev FROM torah_appview.chat_log_head')).rows,
+    ).toEqual(head)
+    expect(
+      (
+        await pool.query(
+          'SELECT status FROM torah_appview.chat_member WHERE convo_id = $1',
+          [ac],
+        )
+      ).rows.every((row) => row.status === 'request'),
+    ).toBe(true)
+    await expect(
+      pool.query(
+        'INSERT INTO torah_appview.chat_message (id, convo_id, sender_did, rev, text, reply_to_message_id) VALUES ($1, $2, $3, $4, $5, $6)',
+        [
+          'invalid-fixture-reference',
+          ac,
+          A,
+          TID.nextStr(),
+          'database scope guard',
+          original.id,
+        ],
+      ),
+    ).rejects.toThrow('chat_message_reply_same_convo')
+  })
+
+  test.each([null, {}, { messageId: 42 }, { messageId: '' }])(
+    'rejects malformed reply reference %j with no message commit',
+    async (replyTo) => {
+      const convoId = await createConvo()
+      const head = (
+        await pool.query('SELECT rev FROM torah_appview.chat_log_head')
+      ).rows
+      const result = await request(A, 'POST', 'sendMessage', {
+        convoId,
+        message: { text: 'invalid reply', replyTo },
+      })
+      expect(result.status).toBe(400)
+      expect(
+        (await pool.query('SELECT id FROM torah_appview.chat_message')).rows,
+      ).toEqual([])
+      expect(
+        (await pool.query('SELECT rev FROM torah_appview.chat_log_head')).rows,
+      ).toEqual(head)
+    },
+  )
+
+  it('uses the pinned message validator for text and facet limits before any message write', async () => {
+    const convoId = await createConvo()
+    for (const message of [
+      { text: 'א'.repeat(1001) },
+      {
+        text: 'valid text',
+        facets: [
+          {
+            index: { byteStart: -1, byteEnd: 1 },
+            features: [
+              {
+                $type: 'app.bsky.richtext.facet#link',
+                uri: 'https://example.test',
+              },
+            ],
+          },
+        ],
+      },
+    ]) {
+      expect(
+        (await request(A, 'POST', 'sendMessage', { convoId, message })).status,
+      ).toBe(400)
+    }
+    expect(
+      (await pool.query('SELECT id FROM torah_appview.chat_message')).rows,
+    ).toEqual([])
+  })
+
+  it('rolls back an earlier reply and its request transition when a later batch target is invalid', async () => {
+    const ab = await createConvo(A, B, false)
+    const original = await send(ab)
+    const cursor = (await readLog(B)).cursor
+    const head = (
+      await pool.query('SELECT rev FROM torah_appview.chat_log_head')
+    ).rows
+    const result = await request(B, 'POST', 'sendMessageBatch', {
+      items: [
+        {
+          convoId: ab,
+          message: {
+            text: 'valid first reply',
+            replyTo: { messageId: original.id },
+          },
+        },
+        {
+          convoId: ab,
+          message: {
+            text: 'invalid later reply',
+            replyTo: { messageId: 'missing' },
+          },
+        },
+      ],
+    })
+    expect(result.status).toBe(400)
+    expect(
+      (await pool.query('SELECT rev FROM torah_appview.chat_log_head')).rows,
+    ).toEqual(head)
+    expect(
+      (
+        await pool.query(
+          'SELECT status FROM torah_appview.chat_member WHERE convo_id = $1 AND did = $2',
+          [ab, B],
+        )
+      ).rows[0].status,
+    ).toBe('request')
+    expect((await readLog(B, cursor)).logs).toEqual([])
+    expect(
+      (
+        await pool.query(
+          'SELECT id FROM torah_appview.chat_message WHERE sender_did = $1',
+          [B],
+        )
+      ).rows,
+    ).toEqual([])
+  })
+
+  it('preserves existing data during migration and reads persisted replies from a separate process', async () => {
+    const convoId = await createConvo()
+    const original = await send(convoId, 'persistent reply target')
+    await pool.query(
+      'ALTER TABLE torah_appview.chat_message DROP COLUMN reply_to_message_id',
+    )
+    await initChatTables(pool)
+    await initChatTables(pool)
+    const response = await reply(B, convoId, original.id)
+    const moduleUrl = new URL('../chat.ts', import.meta.url).href
+    const script = `
+      import pg from 'pg';
+      import { getChatLog } from ${JSON.stringify(moduleUrl)};
+      const pool = new pg.Pool({ connectionString: process.env.TORAH_CHAT_EVENTS_TEST_DATABASE_URL });
+      try { console.log(JSON.stringify(await getChatLog(pool, ${JSON.stringify(A)}, ${JSON.stringify(original.rev)}))); }
+      finally { await pool.end(); }
+    `
+    const { stdout } = await promisify(execFile)(
+      process.execPath,
+      ['--experimental-strip-types', '--input-type=module', '--eval', script],
+      {
+        env: {
+          ...process.env,
+          TORAH_CHAT_EVENTS_TEST_DATABASE_URL: connectionString,
+        },
+        timeout: 15_000,
+      },
+    )
+    const replay = JSON.parse(stdout)
+    expect(replay.logs[0].message).toMatchObject({
+      id: response.id,
+      replyTo: { id: original.id, text: original.text },
+    })
+    lexicons.assertValidXrpcOutput('chat.bsky.convo.getLog', replay)
+  }, 20_000)
+})

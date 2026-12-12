@@ -2756,6 +2756,9 @@ importers:
 
   services/torah-appview:
     dependencies:
+      '@atproto/api':
+        specifier: workspace:^
+        version: link:../../packages/api
       '@atproto/bsky':
         specifier: workspace:^
         version: link:../../packages/bsky
