@@ -2,11 +2,21 @@ import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import express, { type Request, type Response, Router } from 'express'
 import type { PoolClient } from 'pg'
-import { type $Typed, type ChatBskyConvoDefs, lexicons } from '@atproto/api'
+import {
+  type $Typed,
+  AppBskyEmbedRecord,
+  type ChatBskyConvoDefs,
+  lexicons,
+} from '@atproto/api'
 import type { Database } from '@atproto/bsky'
 import { TID } from '@atproto/common'
-import { isValidDid, isValidTid } from '@atproto/syntax'
+import { AtUri, isValidDid, isValidTid } from '@atproto/syntax'
 import { AuthRequiredError, ForbiddenError } from '@atproto/xrpc-server'
+import {
+  CHAT_RAW_EMBED,
+  type ChatPresentation,
+  type ChatPresentationFactory,
+} from './chat-embeds.ts'
 
 type ChatQuery = Pick<Database['pool'], 'query'>
 const EMPTY_CHAT_CURSOR = '2222222222222'
@@ -290,9 +300,10 @@ async function updateConvoRevision(
   )
 }
 
-type PresentedMessage =
+type PresentedMessage = (
   | $Typed<ChatBskyConvoDefs.MessageView>
   | $Typed<ChatBskyConvoDefs.DeletedMessageView>
+) & { [CHAT_RAW_EMBED]?: unknown }
 
 type ChatMessageRow = {
   id: string
@@ -397,8 +408,7 @@ function messageView(message: ChatMessageRow): PresentedMessage {
         text: message.text,
         facets: (message.facets ||
           undefined) as ChatBskyConvoDefs.MessageView['facets'],
-        embed: (message.embed ||
-          undefined) as ChatBskyConvoDefs.MessageView['embed'],
+        [CHAT_RAW_EMBED]: message.embed || undefined,
         replyTo: message.reply_view,
         reactions: message.reactions,
       }
@@ -465,6 +475,8 @@ export async function getChatLog(
   }))
   return { cursor: logs.at(-1)?.rev ?? cursor, logs }
 }
+
+class ChatPresentationUnavailableError extends Error {}
 
 class ChatInputError extends Error {
   name = 'ChatInputError'
@@ -540,6 +552,12 @@ function decodePageCursor(value: unknown, scope: string): PagePosition | null {
 }
 
 function chatError(res: Response, error: unknown) {
+  if (res.destroyed) return res
+  if (error instanceof ChatPresentationUnavailableError)
+    return res.status(503).json({
+      error: 'ServiceUnavailable',
+      message: 'Shared post presentation is unavailable',
+    })
   if (error instanceof ChatInputError) {
     return res.status(400).json({
       error:
@@ -596,6 +614,30 @@ function isInvalidJwtError(err: unknown): boolean {
       typeof err.code === 'string' &&
       err.code.startsWith('ERR_J'))
   )
+}
+
+function presentationSignal(res: Response): AbortSignal {
+  const closed = new AbortController()
+  const cleanup = () => {
+    res.off('close', onClose)
+    res.off('finish', cleanup)
+  }
+  const onClose = () => {
+    if (!res.writableFinished) closed.abort()
+    cleanup()
+  }
+  res.once('close', onClose)
+  res.once('finish', cleanup)
+  return closed.signal
+}
+
+function getPresentation(res: Response): ChatPresentation | undefined {
+  return res.locals.torahChatPresentation
+}
+
+async function presentChatBody<T>(res: Response, body: T): Promise<T> {
+  const presentation = getPresentation(res)
+  return presentation ? presentation.present(body) : body
 }
 
 async function assertMembership(
@@ -1582,6 +1624,7 @@ async function exportChatAccount(
   pool: Database['pool'],
   did: string,
   response: Response,
+  presentation?: ChatPresentation,
 ) {
   const closed = new AbortController()
   const onClose = () => {
@@ -1652,6 +1695,7 @@ async function exportChatAccount(
         signal.throwIfAborted()
         const convo = await buildConvoView(transaction, convoId, did)
         if (!convo) continue
+        await presentation?.present(convo, signal)
         await write({ type: 'conversation', convo })
         let messageCursor: string | undefined
         do {
@@ -1663,6 +1707,7 @@ async function exportChatAccount(
             100,
             messageCursor,
           )
+          await presentation?.present(messages, signal)
           for (const message of messages.messages)
             await write({ type: 'message', convoId, message })
           messageCursor = messages.cursor
@@ -1753,8 +1798,85 @@ function validateMessageBody(nsid: string, body: unknown): void {
   } catch {
     throw new ChatInputError('Invalid message input')
   }
+  const input = body as {
+    message?: ChatMessageInput
+    items?: { message: ChatMessageInput }[]
+  }
+  const messages = input.items?.map((item) => item.message) ?? [input.message!]
+  for (const message of messages) {
+    if (message.embed === undefined) continue
+    if (!AppBskyEmbedRecord.isMain(message.embed))
+      throw new ChatOperationError(
+        'UnsupportedEmbed',
+        'Only shared post embeds are supported',
+      )
+    const uri = new AtUri((message.embed as AppBskyEmbedRecord.Main).record.uri)
+    if (uri.collection !== 'app.bsky.feed.post' || !uri.rkey)
+      throw new ChatOperationError(
+        'UnsupportedEmbed',
+        'Only shared post embeds are supported',
+      )
+  }
 }
 
+/** Resolve any needed post views before the mutation head is acquired. */
+async function prepareMessagePresentation(
+  pool: ChatQuery,
+  callerDid: string,
+  items: { convoId: string; message: ChatMessageInput }[],
+  presentation?: ChatPresentation,
+): Promise<ChatPresentation | undefined> {
+  const embeds: unknown[] = items
+    .map((item) => item.message.embed)
+    .filter((embed) => embed !== undefined)
+  if (!presentation) {
+    if (embeds.length) throw new ChatPresentationUnavailableError()
+    return
+  }
+  const replies = items.filter((item) => item.message.replyTo !== undefined)
+  if (replies.length) {
+    const targets = await pool.query<{
+      id: string
+      convo_id: string
+      embed: unknown
+    }>(
+      `SELECT target.id, target.convo_id, CASE WHEN target.deleted THEN NULL ELSE target.embed END AS embed
+       FROM torah_appview.chat_message target
+       JOIN UNNEST($1::text[], $2::text[]) AS requested(convo_id, message_id)
+         ON requested.convo_id = target.convo_id AND requested.message_id = target.id
+       WHERE EXISTS (SELECT 1 FROM torah_appview.chat_member member WHERE member.convo_id = target.convo_id AND member.did = $3)
+         AND NOT EXISTS (SELECT 1 FROM torah_appview.chat_message_hidden hidden WHERE hidden.message_id = target.id AND hidden.did = $3)`,
+      [
+        replies.map((item) => item.convoId),
+        replies.map((item) => item.message.replyTo!.messageId),
+        callerDid,
+      ],
+    )
+    const found = new Set(
+      targets.rows.map((target) =>
+        JSON.stringify([target.convo_id, target.id]),
+      ),
+    )
+    for (const item of replies)
+      if (
+        !found.has(
+          JSON.stringify([item.convoId, item.message.replyTo!.messageId]),
+        )
+      ) {
+        throw new ChatOperationError(
+          'ReplyTargetNotFound',
+          'Reply target is unavailable in this conversation',
+        )
+      }
+    for (const target of targets.rows)
+      if (target.embed !== null) embeds.push(target.embed)
+  }
+  // Message/reply embed references cannot change after storage except that
+  // deletion clears them. Recheck membership and visibility inside the write
+  // transaction; no newly visible, unprepared reference can be committed.
+  await presentation.prepare(embeds)
+  return presentation
+}
 async function saveMessage(
   transaction: ChatQuery,
   callerDid: string,
@@ -1814,6 +1936,7 @@ async function saveMessage(
 export function createChatRouter(
   db: Pick<Database, 'pool'>,
   authenticate: AuthenticateChatRequest,
+  presentationFactory?: ChatPresentationFactory,
 ): Router {
   if (typeof authenticate !== 'function') {
     throw new TypeError('Chat authentication callback is required')
@@ -1837,6 +1960,11 @@ export function createChatRouter(
         await assertChatAccountEnabled(db.pool, did)
       }
       res.locals.torahChatDid = did
+      res.locals.torahChatPresentation = presentationFactory?.(
+        req,
+        did,
+        presentationSignal(res),
+      )
       next()
     } catch (err: unknown) {
       if (
@@ -1908,7 +2036,12 @@ export function createChatRouter(
       const convo = policy.convoId
         ? await buildConvoView(db.pool, policy.convoId, callerDid)
         : undefined
-      return res.json({ canChat: policy.canChat, ...(convo ? { convo } : {}) })
+      return res.json(
+        await presentChatBody(res, {
+          canChat: policy.canChat,
+          ...(convo ? { convo } : {}),
+        }),
+      )
     } catch {
       return res.status(500).json({
         error: 'InternalServerError',
@@ -1937,7 +2070,12 @@ export function createChatRouter(
     '/xrpc/chat.bsky.actor.exportAccountData',
     async (_req: Request, res: Response) => {
       try {
-        await exportChatAccount(db.pool, getCallerDid(res), res)
+        await exportChatAccount(
+          db.pool,
+          getCallerDid(res),
+          res,
+          getPresentation(res),
+        )
       } catch (error) {
         if (!res.headersSent && !res.destroyed) chatError(res, error)
         else res.destroy()
@@ -2026,7 +2164,7 @@ export function createChatRouter(
         )
         return buildConvoView(transaction, convoId, callerDid)
       })
-      return res.json({ convo })
+      return res.json(await presentChatBody(res, { convo }))
     } catch (err: any) {
       if (err instanceof ChatForbiddenError) {
         return res
@@ -2068,7 +2206,7 @@ export function createChatRouter(
             .status(404)
             .json({ error: 'NotFound', message: 'Convo not found' })
         }
-        return res.json({ convo })
+        return res.json(await presentChatBody(res, { convo }))
       } catch (err: unknown) {
         if (err instanceof ChatAuthError) {
           return res
@@ -2132,7 +2270,12 @@ export function createChatRouter(
       const convos = await Promise.all(
         page.ids.map((id) => buildConvoView(db.pool, id, callerDid)),
       )
-      return res.json({ convos: convos.filter(Boolean), cursor: page.cursor })
+      return res.json(
+        await presentChatBody(res, {
+          convos: convos.filter(Boolean),
+          cursor: page.cursor,
+        }),
+      )
     } catch (error) {
       return chatError(res, error)
     }
@@ -2154,13 +2297,15 @@ export function createChatRouter(
       const convos = await Promise.all(
         page.ids.map((id) => buildConvoView(db.pool, id, did)),
       )
-      return res.json({
-        requests: convos.filter(Boolean).map((convo) => ({
-          ...convo,
-          $type: 'chat.bsky.convo.defs#convoView',
-        })),
-        cursor: page.cursor,
-      })
+      return res.json(
+        await presentChatBody(res, {
+          requests: convos.filter(Boolean).map((convo) => ({
+            ...convo,
+            $type: 'chat.bsky.convo.defs#convoView',
+          })),
+          cursor: page.cursor,
+        }),
+      )
     } catch (error) {
       return chatError(res, error)
     }
@@ -2188,12 +2333,15 @@ export function createChatRouter(
         throw new ChatInputError('convoId is required')
       }
       return res.json(
-        await getMessagePage(
-          db.pool,
-          callerDid,
-          convoId,
-          pageLimit(req.query.limit),
-          req.query.cursor,
+        await presentChatBody(
+          res,
+          await getMessagePage(
+            db.pool,
+            callerDid,
+            convoId,
+            pageLimit(req.query.limit),
+            req.query.cursor,
+          ),
         ),
       )
     } catch (error) {
@@ -2210,15 +2358,23 @@ export function createChatRouter(
         typeof convoId !== 'string' ||
         !convoId ||
         typeof message?.text !== 'string' ||
-        !message.text
+        (!message.text && !message.embed)
       ) {
-        throw new ChatInputError('convoId and message.text required')
+        throw new ChatInputError(
+          'convoId and message text or shared post are required',
+        )
       }
+      const presentation = await prepareMessagePresentation(
+        db.pool,
+        callerDid,
+        [{ convoId, message }],
+        getPresentation(res),
+      )
       const saved = await withChatTransaction(db.pool, async (transaction) => {
         await assertCanSend(transaction, convoId, callerDid)
         return saveMessage(transaction, callerDid, convoId, message)
       })
-      return res.json(saved)
+      return res.json(presentation ? presentation.applyPrepared(saved) : saved)
     } catch (error) {
       return chatError(res, error)
     }
@@ -2238,13 +2394,19 @@ export function createChatRouter(
             typeof item?.convoId !== 'string' ||
             !item.convoId ||
             typeof item.message?.text !== 'string' ||
-            !item.message.text,
+            (!item.message.text && !item.message.embed),
         )
       ) {
         throw new ChatInputError(
-          'Up to 100 items with convoId and message.text are required',
+          'Up to 100 items with convoId and message text or shared post are required',
         )
       }
+      const presentation = await prepareMessagePresentation(
+        db.pool,
+        callerDid,
+        items,
+        getPresentation(res),
+      )
       const saved = await withChatTransaction(db.pool, async (transaction) => {
         // @NOTE Authorize the entire batch before the first message write.
         for (const item of items) {
@@ -2263,7 +2425,11 @@ export function createChatRouter(
         }
         return messages
       })
-      return res.json({ items: saved })
+      return res.json(
+        presentation
+          ? presentation.applyPrepared({ items: saved })
+          : { items: saved },
+      )
     } catch (error) {
       return chatError(res, error)
     }
@@ -2321,7 +2487,7 @@ export function createChatRouter(
         }
         return buildConvoView(transaction, convoId, callerDid)
       })
-      return res.json({ convo })
+      return res.json(await presentChatBody(res, { convo }))
     } catch (error) {
       return chatError(res, error)
     }
@@ -2411,7 +2577,7 @@ export function createChatRouter(
             add,
           ),
         )
-        return res.json({ message })
+        return res.json(await presentChatBody(res, { message }))
       } catch (error) {
         return chatError(res, error)
       }
@@ -2424,7 +2590,12 @@ export function createChatRouter(
       if (cursor !== undefined && typeof cursor !== 'string') {
         throw new ChatInputError('Invalid log cursor')
       }
-      return res.json(await getChatLog(db.pool, getCallerDid(res), cursor))
+      return res.json(
+        await presentChatBody(
+          res,
+          await getChatLog(db.pool, getCallerDid(res), cursor),
+        ),
+      )
     } catch (error) {
       return chatError(res, error)
     }
@@ -2460,7 +2631,7 @@ export function createChatRouter(
             return buildConvoView(transaction, convoId, callerDid)
           },
         )
-        return res.json({ convo })
+        return res.json(await presentChatBody(res, { convo }))
       } catch (error) {
         return chatError(res, error)
       }

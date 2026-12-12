@@ -4,6 +4,7 @@ import * as bsync from '@atproto/bsync'
 import { Secp256k1Keypair } from '@atproto/crypto'
 import { type DidString, ensureValidDid } from '@atproto/syntax'
 import { createChatAuthenticator } from './chat-auth.ts'
+import { createChatPresentationFactory } from './chat-embeds.ts'
 import { createChatRouter, initChatTables } from './chat.ts'
 import { installAvatarThumbnailAlias } from './image-compat.ts'
 
@@ -39,6 +40,14 @@ export async function startTorahAppView(options: TorahAppViewOptions) {
   stack.defer(() => db.close())
   await db.migrateToLatestOrThrow()
   await initChatTables(db.pool)
+  // Presentation queries use the AppView dataplane pool. Keep held chat export
+  // snapshots/writers in a separate bounded pool so they cannot starve it.
+  const chatDb = new bsky.Database({
+    url: options.dbUrl,
+    schema: 'torah_appview',
+    poolSize: 4,
+  })
+  stack.defer(() => chatDb.close())
 
   const dataplane = await bsky.DataPlaneServer.create(
     db,
@@ -112,8 +121,9 @@ export async function startTorahAppView(options: TorahAppViewOptions) {
   bsyncService.ctx.dataplaneClients = [appview.ctx.dataplane]
 
   const chatRouter = createChatRouter(
-    db,
+    chatDb,
     createChatAuthenticator(appview.ctx.authVerifier),
+    createChatPresentationFactory(appview.ctx),
   )
   appview.app.use(chatRouter)
   const routes = (appview.app as any)._router.stack
@@ -141,6 +151,7 @@ export async function startTorahAppView(options: TorahAppViewOptions) {
     bsyncService,
     dataplane,
     db,
+    chatDb,
     repoSub,
     [Symbol.asyncDispose]() {
       return cleanup.disposeAsync()

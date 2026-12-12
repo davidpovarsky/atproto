@@ -35,6 +35,11 @@ execution; the compiler rewrites them in `dist`.
 `startTorahAppView` owns the database, local dataplane, bsync, AppView and their
 subscriptions. Its disposable stack closes acquired resources even when startup
 fails. The executable installs shutdown handlers and disposes the same runtime.
+Chat uses a separate four-connection pool in the same database/schema. The local
+AppView/dataplane pool allows ten connections and bsync allows five: the runtime
+therefore configures at most nineteen connections, excluding independent
+operator/admin clients. The separate chat pool prevents held export snapshots
+from exhausting the pool needed to hydrate shared posts.
 
 Bsync's new notification fanout is connected to the AppView's real local
 dataplane client before the AppView accepts traffic. The configured empty list
@@ -203,7 +208,57 @@ supporting unique index without synthesizing replies for old messages. No copied
 quote body is stored, so later read/replay cannot resurrect removed target text.
 An older runtime drops reply presentation and validation; a feature-preserving
 rollback must retain these rules together with the existing request/deletion
-privacy guards. Shared-post embed view hydration is a separate remaining gate.
+privacy guards. Shared-post views use the current-viewer presentation described below.
+
+## Shared posts in messages
+
+A message may contain an empty string with a valid `app.bsky.embed.record`
+reference to an `app.bsky.feed.post`. The pinned Lexicon validates its URI/CID
+and input structure. Unsupported group join-link embeds and references to other
+collections are rejected; this does not enable group chats. The database stores
+only the original strong reference, never a copied post body or hydrated view.
+
+All message return paths, including one-level replies, event replay, conversation
+lists, reactions and JSONL export, hydrate a real record view through this
+network's existing AppView. The official hydrator and views apply the current
+viewer's blocks, takedowns, labels and indexed profile/post metadata. A blocked
+post returns the standard blocked view; an unavailable post returns not-found.
+Legacy cached embed views contribute only an identifiable URI and are hydrated
+again: their stored body, author or visibility state is never trusted. Unsupported
+legacy embed shapes are omitted from presentation without deleting stored data.
+
+Hydration uses only the local dataplane. Handle resolution uses its indexed
+handle map, and external hydration is disabled. Standard metadata already present
+in an indexed post, such as a Sefaria source card, remains in its view; fetching
+that card from a public service is not part of chat presentation. Every request
+has a bounded cache of at most 256 views; pages contain at most 200 unique post
+references and hydrate serial chunks of at most 25. Subsequent requests re-read
+current visibility rather than reusing another request's cache.
+
+Send and batch-send prepare the required views before acquiring the mutation-head
+lock. They then recheck membership, incoming policy and reply-target visibility
+inside the existing transaction. Preparation failure commits no message or
+request acceptance; a later retry hydrates again. This is not an exactly-once
+send guarantee after a committed response is lost: the protocol supplies no
+client idempotency key. The final transaction still serializes revision allocation
+and all delivery writes. Other returned views are hydrated after their mutation
+transaction releases its connections.
+
+Export keeps its chat snapshot in the separate chat pool while presentation uses
+the AppView/dataplane pool. Message membership/body pages reflect the export
+snapshot; shared-post views reflect the current AppView data observed while
+presenting each page. A per-request instance of the official hydrator attaches
+the response/export cancellation signal and a fifteen-second RPC deadline.
+Disconnecting releases the export's checked-out chat client without waiting for
+held dataplane connections. SQL work already queued inside the upstream RPC
+server may drain only when its pool slots become available; cancelling the RPC
+is not a promise to cancel an already submitted PostgreSQL query.
+
+Older binaries without this presentation path cannot faithfully display embed-only
+messages and may return raw stored input in place of a view. A feature-preserving
+rollback must retain shared-post presentation, reply support and all existing
+request/deletion privacy guards. No new schema migration is required by this
+increment; backups still need all chat and indexed AppView state together.
 
 ## Direct conversation availability
 
@@ -365,8 +420,13 @@ The runtime suite needs a third empty loopback database. It runs the actual
 AppView and bsync migrations, starts the compiled service on ephemeral ports,
 checks health and authenticated chat, and proves notification read-state writes
 reach PostgreSQL through authenticated bsync and the local dataplane. It also
-checks that an invalid internal key cannot write. Its declared repository source
-is an empty local fixture: this suite does not certify firehose content ingestion.
+checks that an invalid internal key cannot write. Shared-post cases use real
+indexed records, SQL and the local HTTP dataplane for views, privacy, deletion,
+replay, export, bounded batches and resource contention/cancellation. Their
+additional router accepts only fixture-owned header actors; real signed verifier
+coverage remains in the separate security suite. The declared repository source
+is an empty local fixture: this suite does not certify firehose content ingestion
+or the complete PDS chat proxy/client journey.
 The dedicated CI workflow creates all three separate databases.
 
 This package is intentionally excluded from the root Vitest unit workspace:
