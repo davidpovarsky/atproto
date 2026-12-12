@@ -22,6 +22,7 @@ export default function (server: Server, ctx: AppContext) {
         internalNote,
         publicNote,
         isAutomated,
+        meta,
       } = input.body
 
       if ((reportId === undefined) === (eventId === undefined)) {
@@ -43,12 +44,15 @@ export default function (server: Server, ctx: AppContext) {
       }
 
       const row = await createReportActivity(ctx.db, {
+        inboxStartAt: ctx.cfg.inbox.startAt,
+        inboxPushEnabled: ctx.cfg.inbox.pushEnabled,
         reportId,
         eventId,
         activityType,
         internalNote: internalNote ?? undefined,
         publicNote: publicNote ?? undefined,
         isAutomated: isAutomated ?? false,
+        meta,
         createdBy: createdBy ?? ctx.cfg.service.did,
       })
 

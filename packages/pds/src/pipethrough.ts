@@ -1,9 +1,15 @@
 import type { IncomingHttpHeaders, ServerResponse } from 'node:http'
-import { PassThrough, type Readable, finished } from 'node:stream'
+import {
+  type Duplex,
+  PassThrough,
+  type Readable,
+  finished,
+  pipeline,
+} from 'node:stream'
 import type { Request } from 'express'
 import { Agent, type Dispatcher, Pool, interceptors } from 'undici'
 import {
-  decodeStream,
+  createDecoders,
   getServiceEndpoint,
   omit,
   streamToNodeBuffer,
@@ -20,15 +26,34 @@ import {
   excludeErrorResult,
   parseReqNsid,
 } from '@atproto/xrpc-server'
-import { isUnicastIp, unicastLookup } from '@atproto-labs/fetch-node'
+import {
+  createLimitedLookup,
+  createUnicastLookup,
+  isUnicastIp,
+} from '@atproto-labs/fetch-node'
 import { buildProxiedContentEncoding } from '@atproto-labs/xrpc-utils'
-import { isAccessPrivileged } from './auth-scope.js'
+import { AuthScope, isAccessPrivileged } from './auth-scope.js'
 import type { ProxyConfig } from './config/config.js'
 import type { AppContext } from './context.js'
-import { chat, com, tools } from './lexicons/index.js'
+import { com, tools } from './lexicons/index.js'
 import { httpLogger } from './logger.js'
+import {
+  ProxyLimitExceededError,
+  type ProxyLimiter,
+  limiterInterceptor,
+} from './proxy-limiter.js'
 
-export function buildProxyAgent(cfg: ProxyConfig): Dispatcher {
+/**
+ * `dns.lookup`, one call at a time: how user named hosts are resolved with
+ * `PDS_USE_SYSTEM_DNS_LOOKUP`. Shared by `safeFetch` and every proxy agent, so
+ * that together they hold one libuv threadpool thread at most.
+ */
+export const safeSystemDnsLookup = createLimitedLookup()
+
+export function buildProxyAgent(
+  cfg: ProxyConfig,
+  limiter?: ProxyLimiter,
+): Dispatcher {
   const agent = new Agent({
     allowH2: cfg.allowHTTP2,
     headersTimeout: cfg.headersTimeout,
@@ -48,11 +73,22 @@ export function buildProxyAgent(cfg: ProxyConfig): Dispatcher {
           return new Pool(origin, opts)
         },
     connect: {
-      lookup: cfg.disableSsrfProtection ? undefined : unicastLookup,
+      // @NOTE Hostnames come from DID documents, so whoever controls one picks
+      // the nameservers that answer: `createResolverLookup` keeps unresponsive
+      // ones off libuv's threadpool.
+      lookup: cfg.disableSsrfProtection
+        ? undefined
+        : createUnicastLookup({
+            lookup: cfg.useSystemDnsLookup ? safeSystemDnsLookup : undefined,
+          }),
     },
   })
 
   return agent.compose(
+    // compose() wraps in list order, so the first interceptor is the innermost
+    // one. The limiter has to be inside the retry interceptor for a retried
+    // attempt to count against the limit like any other request on the wire.
+    limiter ? limiterInterceptor(limiter) : (dispatch) => dispatch,
     cfg.maxRetries > 0
       ? interceptors.retry({
           statusCodes: [], // Only retry on socket errors
@@ -65,6 +101,10 @@ export function buildProxyAgent(cfg: ProxyConfig): Dispatcher {
 
 export const proxyHandler = (ctx: AppContext): CatchallHandler => {
   const performAuth = ctx.authVerifier.authorization<RpcPermissionMatch>({
+    authorize: (permissions, { params }) => permissions.assertRpc(params),
+  })
+  const performInboxAuth = ctx.authVerifier.authorization<RpcPermissionMatch>({
+    additional: [AuthScope.Takendown],
     authorize: (permissions, { params }) => permissions.assertRpc(params),
   })
 
@@ -89,7 +129,7 @@ export const proxyHandler = (ctx: AppContext): CatchallHandler => {
       }
 
       const lxm = parseReqNsid(req)
-      if (PROTECTED_METHODS.has(lxm)) {
+      if (isProtectedMethod(lxm)) {
         throw new InvalidRequestError('Bad token method', 'InvalidToken')
       }
 
@@ -97,6 +137,7 @@ export const proxyHandler = (ctx: AppContext): CatchallHandler => {
         url: origin,
         did,
         serviceId,
+        isConfiguredAppView,
       } = await parseProxyInfo(ctx, req, lxm)
       // Phase 1 of service auth updates: the scope check sees the combined
       // did#serviceId form (so OAuth callers' rpc:?aud=did#service scopes
@@ -105,7 +146,9 @@ export const proxyHandler = (ctx: AppContext): CatchallHandler => {
       const scopeAud = `${did}#${serviceId}`
       const tokenAud = did
 
-      const authResult = await performAuth({
+      const authResult = await (
+        lxm.startsWith('tools.ozone.inbox.') ? performInboxAuth : performAuth
+      )({
         req,
         res,
         params: { lxm, aud: scopeAud },
@@ -116,7 +159,7 @@ export const proxyHandler = (ctx: AppContext): CatchallHandler => {
       if (
         credentials.type === 'access' &&
         !isAccessPrivileged(credentials.scope) &&
-        PRIVILEGED_METHODS.has(lxm)
+        isPrivilegedMethod(lxm)
       ) {
         throw new InvalidRequestError('Bad token method', 'InvalidToken')
       }
@@ -125,6 +168,8 @@ export const proxyHandler = (ctx: AppContext): CatchallHandler => {
         'accept-encoding': req.headers['accept-encoding'] || 'identity',
         'accept-language': req.headers['accept-language'],
         'atproto-accept-labelers': req.headers['atproto-accept-labelers'],
+        ...getAtprotoPassthroughHeaders(req.headers),
+        // @NOTE deprecated; use `x-atproto-bsky-topics`
         'x-bsky-topics': req.headers['x-bsky-topics'],
 
         'content-type': body && req.headers['content-type'],
@@ -142,7 +187,9 @@ export const proxyHandler = (ctx: AppContext): CatchallHandler => {
         headers,
       }
 
-      await pipethroughStream(ctx, req, dispatchOptions, (upstream) => {
+      const agent = proxyAgentFor(ctx, isConfiguredAppView)
+
+      await pipethroughStream(ctx, req, agent, dispatchOptions, (upstream) => {
         res.status(upstream.statusCode)
 
         for (const [name, val] of responseHeaders(upstream.headers)) {
@@ -207,7 +254,11 @@ export async function pipethrough(
 
   const lxm = parseReqNsid(req)
 
-  const { url: origin, did: aud } = await parseProxyInfo(ctx, req, lxm)
+  const {
+    url: origin,
+    did: aud,
+    isConfiguredAppView,
+  } = await parseProxyInfo(ctx, req, lxm)
 
   const dispatchOptions: Dispatcher.RequestOptions = {
     origin,
@@ -216,6 +267,8 @@ export async function pipethrough(
     headers: {
       'accept-language': req.headers['accept-language'],
       'atproto-accept-labelers': req.headers['atproto-accept-labelers'],
+      ...getAtprotoPassthroughHeaders(req.headers),
+      // @NOTE deprecated; use `x-atproto-bsky-topics`
       'x-bsky-topics': req.headers['x-bsky-topics'],
 
       // Because we sometimes need to interpret the response (e.g. during
@@ -239,7 +292,12 @@ export async function pipethrough(
     highWaterMark: 2 * 65536, // twice the default (64KiB)
   }
 
-  const { headers, body } = await pipethroughRequest(ctx, req, dispatchOptions)
+  const { headers, body } = await pipethroughRequest(
+    ctx,
+    req,
+    proxyAgentFor(ctx, isConfiguredAppView),
+    dispatchOptions,
+  )
 
   return {
     encoding: safeString(headers['content-type']) ?? 'application/json',
@@ -250,6 +308,21 @@ export async function pipethrough(
 
 // Request setup/formatting
 // -------------------
+
+function getAtprotoPassthroughHeaders(
+  headers: IncomingHttpHeaders,
+): IncomingHttpHeaders {
+  // @NOTE node lower-cases all incoming header names, so a case-sensitive
+  // prefix check is sufficient here. This runs on the request hot path, so we
+  // build the result imperatively rather than via intermediate arrays.
+  const result: IncomingHttpHeaders = {}
+  for (const name in headers) {
+    if (name.startsWith('x-atproto-')) {
+      result[name] = headers[name]
+    }
+  }
+  return result
+}
 
 export function computeProxyTo(
   ctx: AppContext,
@@ -274,18 +347,35 @@ export function bareDidFromProxyTo(proxyTo: string): string {
   return hashIndex === -1 ? proxyTo : proxyTo.slice(0, hashIndex)
 }
 
+export type ProxyInfo = {
+  url: string
+  did: string
+  serviceId: string
+  /**
+   * Whether {@link url} is this PDS's configured AppView, which the operator
+   * set, rather than one resolved from a (user controlled) DID document.
+   */
+  isConfiguredAppView: boolean
+}
+
 export async function parseProxyInfo(
   ctx: AppContext,
   req: Request,
   lxm: string,
-): Promise<{ url: string; did: string; serviceId: string }> {
+): Promise<ProxyInfo> {
   // /!\ Hot path
 
   const proxyToHeader = req.header('atproto-proxy')
   if (proxyToHeader) return parseProxyHeader(ctx, proxyToHeader)
 
   const { serviceId, serviceInfo } = defaultService(ctx, lxm)
-  if (serviceInfo) return { ...serviceInfo, serviceId }
+  if (serviceInfo) {
+    return {
+      ...serviceInfo,
+      serviceId,
+      isConfiguredAppView: serviceInfo === ctx.cfg.bskyAppView,
+    }
+  }
 
   throw new InvalidRequestError(`No service configured for ${lxm}`)
 }
@@ -294,7 +384,7 @@ export const parseProxyHeader = async (
   // Using subset of AppContext for testing purposes
   ctx: Pick<AppContext, 'cfg' | 'idResolver'>,
   proxyTo: string,
-): Promise<{ did: string; url: string; serviceId: string }> => {
+): Promise<ProxyInfo> => {
   // /!\ Hot path
 
   const hashIndex = proxyTo.indexOf('#')
@@ -325,7 +415,12 @@ export const parseProxyHeader = async (
     ctx.cfg.bskyAppView &&
     proxyTo === `${ctx.cfg.bskyAppView.did}#bsky_appview`
   ) {
-    return { did, url: ctx.cfg.bskyAppView.url, serviceId }
+    return {
+      did,
+      url: ctx.cfg.bskyAppView.url,
+      serviceId,
+      isConfiguredAppView: true,
+    }
   }
 
   const didDoc = await ctx.idResolver.did.resolve(did)
@@ -338,7 +433,21 @@ export const parseProxyHeader = async (
     throw new InvalidRequestError('could not resolve proxy did service url')
   }
 
-  return { did, url, serviceId }
+  return { did, url, serviceId, isConfiguredAppView: false }
+}
+
+/**
+ * Only the configured AppView skips SSRF protection. Every other target,
+ * including any URL resolved from a DID document, goes through the protected
+ * {@link AppContext.proxyAgent}.
+ */
+function proxyAgentFor(
+  ctx: AppContext,
+  isConfiguredAppView: boolean,
+): Dispatcher {
+  return isConfiguredAppView && ctx.appViewProxyAgent
+    ? ctx.appViewProxyAgent
+    : ctx.proxyAgent
 }
 
 /**
@@ -350,16 +459,21 @@ export const parseProxyHeader = async (
 async function pipethroughStream(
   ctx: AppContext,
   req: Request,
+  agent: Dispatcher,
   dispatchOptions: Dispatcher.RequestOptions,
   successStreamFactory: Dispatcher.StreamFactory,
 ): Promise<void> {
   return new Promise<void>((resolve, reject) => {
-    void ctx.proxyAgent
+    void agent
       .stream(dispatchOptions, (upstream) => {
         if (upstream.statusCode >= 400) {
           const passThrough = new PassThrough()
 
-          void tryParsingError(upstream.headers, passThrough).then((parsed) => {
+          void tryParsingError(
+            upstream.headers,
+            passThrough,
+            ctx.cfg.proxy.maxResponseSize,
+          ).then((parsed) => {
             const xrpcError = new PipethroughUpstreamError(upstream, parsed, {
               cause: dispatchOptions,
             })
@@ -398,17 +512,22 @@ async function pipethroughStream(
 async function pipethroughRequest(
   ctx: AppContext,
   req: Request,
+  agent: Dispatcher,
   dispatchOptions: Dispatcher.RequestOptions,
 ) {
   // HandlerPipeThroughStream requires a readable stream to be returned, so we
   // use the (less efficient) request() function instead.
 
-  const upstream = await ctx.proxyAgent
+  const upstream = await agent
     .request(dispatchOptions)
     .catch(handleUpstreamRequestError.bind(req))
 
   if (upstream.statusCode >= 400) {
-    const parsed = await tryParsingError(upstream.headers, upstream.body)
+    const parsed = await tryParsingError(
+      upstream.headers,
+      upstream.body,
+      ctx.cfg.proxy.maxResponseSize,
+    )
 
     throw new PipethroughUpstreamError(upstream, parsed, {
       cause: dispatchOptions,
@@ -423,11 +542,66 @@ function handleUpstreamRequestError(
   err: unknown,
   message = 'Upstream service unreachable',
 ): never {
+  throwIfLimitExceeded(this.res, err)
+
   const logger = isPinoHttpRequest(this) ? this.log : httpLogger
   logger.error({ err }, message)
   throw new XRPCServerError(ResponseType.UpstreamFailure, message, undefined, {
     cause: err,
   })
+}
+
+/**
+ * Throws if `err` is this PDS's own limit on requests to the AppView turning
+ * a request away, and does nothing for any other error. The request was never
+ * sent, so it is answered like any other rate limit, with a `Retry-After`
+ * header on `res`, so that clients back off, instead of as an upstream
+ * failure.
+ *
+ * The proxy paths get here through {@link handleUpstreamRequestError}. A
+ * handler that calls the AppView itself, with `ctx.bskyAppView.client`, must
+ * call this on a failure it would otherwise pass on.
+ */
+export function throwIfLimitExceeded(
+  res: ServerResponse | undefined,
+  err: unknown,
+): void {
+  const exceeded = limitExceeded(err)
+  if (!exceeded) return
+
+  res?.setHeader('Retry-After', retryAfterSeconds(exceeded.retryAfterMs))
+  res?.appendHeader('Access-Control-Expose-Headers', 'Retry-After')
+  throw new XRPCServerError(
+    ResponseType.RateLimitExceeded,
+    'Too many requests to the upstream service',
+    undefined,
+    { cause: err },
+  )
+}
+
+function limitExceeded(err: unknown): ProxyLimitExceededError | undefined {
+  if (err instanceof ProxyLimitExceededError) return err
+  // The lex client wraps whatever its fetch threw in an error of its own.
+  if (err instanceof Error && err.cause instanceof ProxyLimitExceededError) {
+    return err.cause
+  }
+  return undefined
+}
+
+const RETRY_AFTER_JITTER_SECONDS = 5
+
+/**
+ * The Retry-After value for a request turned away by the proxy limiter: the
+ * time the queue needs to drain plus a random 0 to 5 seconds. Without the
+ * random part every client turned away in the same moment would come back in
+ * the same moment, and the surge that filled the queue would repeat.
+ */
+export function retryAfterSeconds(
+  retryAfterMs: number,
+  random: () => number = Math.random,
+): number {
+  const jitter = Math.floor(random() * (RETRY_AFTER_JITTER_SECONDS + 1))
+  return Math.ceil(retryAfterMs / 1e3) + jitter
 }
 
 function isPinoHttpRequest(req: Request): req is Request & {
@@ -447,6 +621,7 @@ export function isJsonContentType(contentType?: string): boolean | undefined {
 async function tryParsingError(
   headers: IncomingHttpHeaders,
   readable: Readable,
+  maxSize: number,
 ): Promise<{ error?: string; message?: string }> {
   if (isJsonContentType(headers['content-type']) === false) {
     // We don't known how to parse non JSON content types so we can discard the
@@ -477,6 +652,7 @@ async function tryParsingError(
     const buffer = await bufferUpstreamResponse(
       readable,
       headers['content-encoding'],
+      maxSize,
     )
 
     const errInfo: unknown = JSON.parse(buffer.toString('utf8'))
@@ -492,10 +668,26 @@ async function tryParsingError(
 
 async function bufferUpstreamResponse(
   readable: Readable,
-  contentEncoding?: string | string[],
+  contentEncoding: string | string[] | undefined,
+  maxSize: number,
 ): Promise<Buffer> {
   try {
-    return await streamToNodeBuffer(decodeStream(readable, contentEncoding))
+    // @NOTE maxResponseSize bounds the wire stream that undici reads, and
+    // decoding it can yield a much larger buffer, so the decoded stream needs
+    // its own bound. `createDecoders` applies it even when there is no
+    // content-encoding, so that an identity-encoded body is bounded too.
+    return await streamToNodeBuffer(
+      pipeline(
+        [
+          readable,
+          ...createDecoders(contentEncoding, {
+            maxSize,
+            maxSizeError: () => new TypeError('upstream response too large'),
+          }),
+        ],
+        () => {},
+      ) as Duplex,
+    )
   } catch (err) {
     if (!readable.destroyed) readable.destroy()
 
@@ -510,11 +702,13 @@ async function bufferUpstreamResponse(
 
 export async function asPipeThroughBuffer(
   input: HandlerPipeThroughStream,
+  maxSize: number,
 ): Promise<HandlerPipeThroughBuffer> {
   return {
     buffer: await bufferUpstreamResponse(
       input.stream,
       input.headers?.['content-encoding'],
+      maxSize,
     ),
     headers: omit(input.headers, ['content-encoding', 'content-length']),
     encoding: input.encoding,
@@ -568,16 +762,22 @@ function* responseHeaders(
  */
 export class LxmSet {
   private inner: Set<string>
-  private original: Iterable<string>
   constructor(items: Iterable<string>) {
     this.inner = new Set(Array.from(items, normalizeLxm))
-    this.original = items
   }
   has(lxm: string) {
     return this.inner.has(normalizeLxm(lxm))
   }
-  *[Symbol.iterator](): Iterator<string> {
-    yield* this.original
+}
+
+/** Matches methods within a namespace, case-insensitively. */
+export class LxmPrefix {
+  private readonly prefix: string
+  constructor(namespace: string) {
+    this.prefix = `${normalizeLxm(namespace)}.`
+  }
+  has(lxm: string): boolean {
+    return normalizeLxm(lxm).startsWith(this.prefix)
   }
 }
 
@@ -585,32 +785,25 @@ export function normalizeLxm(lxm: string) {
   return lxm.toLowerCase()
 }
 
-export const CHAT_BSKY_METHODS = new LxmSet([
-  chat.bsky.actor.deleteAccount.$lxm,
-  chat.bsky.actor.exportAccountData.$lxm,
-  chat.bsky.convo.deleteMessageForSelf.$lxm,
-  chat.bsky.convo.getConvo.$lxm,
-  chat.bsky.convo.getConvoForMembers.$lxm,
-  chat.bsky.convo.getLog.$lxm,
-  chat.bsky.convo.getMessages.$lxm,
-  chat.bsky.convo.leaveConvo.$lxm,
-  chat.bsky.convo.listConvos.$lxm,
-  chat.bsky.convo.muteConvo.$lxm,
-  chat.bsky.convo.sendMessage.$lxm,
-  chat.bsky.convo.sendMessageBatch.$lxm,
-  chat.bsky.convo.unmuteConvo.$lxm,
-  chat.bsky.convo.updateRead.$lxm,
-])
+/** Whether a method requires full access or a privileged app password. */
+export function isPrivilegedMethod(lxm: string): boolean {
+  return CHAT_PRIVILEGED_METHODS.has(lxm) || LOCAL_PRIVILEGED_METHODS.has(lxm)
+}
 
-export const PRIVILEGED_METHODS = new LxmSet([
-  ...CHAT_BSKY_METHODS,
+const CHAT_PRIVILEGED_METHODS = new LxmPrefix('chat.bsky')
+const LOCAL_PRIVILEGED_METHODS = new LxmSet([
   com.atproto.server.createAccount.$lxm,
 ])
+
+/** Whether a method is reserved for direct account-management requests. */
+export function isProtectedMethod(lxm: string): boolean {
+  return PROTECTED_METHODS.has(lxm)
+}
 
 // These endpoints are related to account management and must be used directly,
 // not proxied or service-authed. Service auth may be utilized between PDS and
 // entryway for these methods.
-export const PROTECTED_METHODS = new LxmSet([
+const PROTECTED_METHODS = new LxmSet([
   com.atproto.admin.sendEmail.$lxm,
   com.atproto.identity.requestPlcOperationSignature.$lxm,
   com.atproto.identity.signPlcOperation.$lxm,
@@ -637,12 +830,14 @@ const defaultService = (
   serviceInfo: { url: string; did: string } | null
 } => {
   switch (nsid) {
+    case tools.ozone.inbox.appealActionedSubject.$lxm:
     case tools.ozone.communication.createTemplate.$lxm:
     case tools.ozone.communication.deleteTemplate.$lxm:
     case tools.ozone.communication.listTemplates.$lxm:
     case tools.ozone.communication.updateTemplate.$lxm:
     case tools.ozone.moderation.cancelScheduledActions.$lxm:
     case tools.ozone.moderation.emitEvent.$lxm:
+    case tools.ozone.moderation.emitEvents.$lxm:
     case tools.ozone.moderation.getAccountTimeline.$lxm:
     case tools.ozone.moderation.getEvent.$lxm:
     case tools.ozone.moderation.getRecord.$lxm:
@@ -656,6 +851,7 @@ const defaultService = (
     case tools.ozone.safelink.queryEvents.$lxm:
     case tools.ozone.safelink.queryRules.$lxm:
     case tools.ozone.safelink.removeRule.$lxm:
+    case tools.ozone.safelink.syncSource.$lxm:
     case tools.ozone.safelink.updateRule.$lxm:
     case tools.ozone.team.addMember.$lxm:
     case tools.ozone.team.deleteMember.$lxm:

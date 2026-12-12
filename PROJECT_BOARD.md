@@ -28,6 +28,10 @@ Things worth testing or researching before deciding whether to implement them.
 
 ## Open Questions
 
+- The current upstream AppView auth API uses `standardRead()` / `standardWriteService()` and `auth/verifier.js`; the Torah service adapter and its actual-verifier fixture must migrate together before accepting an upstream-based runtime. Preserve per-method authorization and the bare chat service DID as an alternate audience.
+- `@atproto/bsync` now requires `dataplane.urls` / TLS configuration. Keep the independent loopback topology explicit when upgrading the Torah service; an absent `dataplane` object fails during startup.
+- Before building Torah service images from the updated workspace, align the pinned pnpm/Node versions, service `files` field, codegen, and notification/feed configuration with upstream. A clean source merge alone does not establish startup, migration, or deployment compatibility.
+
 Important unresolved questions or uncertainties.
 
 ## Planned / Todo

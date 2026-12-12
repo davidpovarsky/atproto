@@ -1,5 +1,5 @@
 import assert from 'node:assert'
-import { lexParse } from '@atproto/lex'
+import { lexParseJsonBytes } from '@atproto/lex-json'
 import { AtUri } from '@atproto/syntax'
 import {
   type BsyncClient,
@@ -13,7 +13,6 @@ import {
   Method,
   type MuteOperation,
   MuteOperation_Type,
-  type NotifOperation,
   type Operation,
 } from '../../proto/bsync_pb.js'
 import { Namespaces } from '../../stash.js'
@@ -23,7 +22,6 @@ import { countAll, excluded } from './db/util.js'
 export type BsyncCursors = {
   op?: string
   mute?: string
-  notif?: string
 }
 
 export class BsyncSubscription {
@@ -56,7 +54,6 @@ export class BsyncSubscription {
     if (this.ac) return
     this.ac = new AbortController()
     this.scanMuteOperations()
-    this.scanNotifOperations()
     this.scanOperations()
   }
 
@@ -82,8 +79,7 @@ export class BsyncSubscription {
   private isCaughtUp(targets: BsyncCursors) {
     return (
       gteCursor(this.cursors.op, targets.op) &&
-      gteCursor(this.cursors.mute, targets.mute) &&
-      gteCursor(this.cursors.notif, targets.notif)
+      gteCursor(this.cursors.mute, targets.mute)
     )
   }
 
@@ -237,39 +233,6 @@ export class BsyncSubscription {
     }
   }
 
-  private scanNotifOperations() {
-    this.startScanning(async (cursor, signal) => {
-      const res = await this.bsyncClient.scanNotifOperations(
-        { cursor },
-        { signal },
-      )
-
-      await this.processNotifOperations(res.operations)
-      this.cursors.notif = res.cursor
-
-      return res.cursor
-    })
-  }
-
-  private async processNotifOperations(operations: NotifOperation[]) {
-    for (const op of operations) {
-      const { actorDid, priority } = op
-      if (priority !== undefined) {
-        await this.db.db
-          .insertInto('actor_state')
-          .values({
-            did: actorDid,
-            priorityNotifs: priority,
-            lastSeenNotifs: new Date().toISOString(),
-          })
-          .onConflict((oc) =>
-            oc.column('did').doUpdateSet({ priorityNotifs: priority }),
-          )
-          .execute()
-      }
-    }
-  }
-
   private scanOperations() {
     this.startScanning(async (cursor, signal) => {
       const res = await this.bsyncClient.scanOperations({ cursor }, { signal })
@@ -378,8 +341,8 @@ const handleSubjectActivitySubscriptionOperation: HandleOperation = async (
   }
 
   const parsed =
-    lexParse<app.bsky.notification.defs.SubjectActivitySubscription>(
-      Buffer.from(payload).toString('utf8'),
+    lexParseJsonBytes<app.bsky.notification.defs.SubjectActivitySubscription>(
+      payload,
     )
   const {
     subject,
@@ -420,9 +383,8 @@ const handleAgeAssuranceEventOperation: HandleOperation = async (
   const { actorDid, method, payload } = op
   if (method !== Method.CREATE) return
 
-  const parsed = lexParse<app.bsky.unspecced.defs.AgeAssuranceEvent>(
-    Buffer.from(payload).toString('utf8'),
-  )
+  const parsed =
+    lexParseJsonBytes<app.bsky.unspecced.defs.AgeAssuranceEvent>(payload)
   const { status, createdAt } = parsed
 
   const update = {
@@ -444,9 +406,7 @@ const handleAgeAssuranceV2EventOperation: HandleOperation = async (
   const { actorDid, method, payload } = op
   if (method !== Method.CREATE) return
 
-  const parsed = lexParse<app.bsky.ageassurance.defs.Event>(
-    Buffer.from(payload).toString('utf8'),
-  )
+  const parsed = lexParseJsonBytes<app.bsky.ageassurance.defs.Event>(payload)
   const { status, createdAt, access, countryCode, regionCode } = parsed
 
   const update = {
@@ -490,9 +450,7 @@ const handleBookmarkOperation: HandleOperation = async (
   }
 
   if (method === Method.CREATE) {
-    const parsed = lexParse<app.bsky.bookmark.defs.Bookmark>(
-      Buffer.from(payload).toString('utf8'),
-    )
+    const parsed = lexParseJsonBytes<app.bsky.bookmark.defs.Bookmark>(payload)
     const {
       subject: { uri, cid },
     } = parsed

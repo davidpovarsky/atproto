@@ -1,12 +1,14 @@
 import assert from 'node:assert'
 import { SECOND, noUndefinedVals } from '@atproto/common'
-import { type DidString, isDidString } from '@atproto/lex'
+import { type DidString, isDidString } from '@atproto/lex-schema'
 import { subLogger as log } from './logger.js'
 
 type LiveNowConfig = {
   did: DidString
   domains: string[]
 }[]
+
+export type NotificationsV2Algorithm = 'algoGravity' | 'algoLookback'
 
 export interface KwsConfig {
   apiKey: string
@@ -38,10 +40,13 @@ export interface ServerConfigValues {
   version?: string
   debugMode?: boolean
   port?: number
+  httpDrainTimeoutMs?: number
   publicUrl?: string
   serverDid: DidString
   alternateAudienceDids: DidString[]
   entrywayJwtPublicKeyHex?: string
+  bsgJwtSecret?: string
+  internalServiceSecrets?: Record<string, string>
   liveNowConfig?: LiveNowConfig
   // external services
   etcdHosts: string[]
@@ -61,15 +66,18 @@ export interface ServerConfigValues {
   rolodexApiKey?: string
   rolodexHttpVersion?: '1.1' | '2'
   rolodexIgnoreBadTls?: boolean
+  externalRecordsSafeDomains?: string[]
   searchUrl?: string
+  typeaheadUrls?: string[]
+  typeaheadProhibitedTermsFile?: string
   searchTagsHide: Set<string>
   searchTagsHideAll: Set<string>
   suggestionsUrl?: string
   suggestionsApiKey?: string
-  topicsUrl?: string
-  topicsApiKey?: string
+  atmosphereExploreTabService?: string
   irisUrl?: string
-  irisFeedUris?: Set<string> // `iris:feed:enable` gate to serve via iris instead of seeemore
+  bskyFeedgenDids: Set<string>
+  irisApiKey?: string
   irisStagingUrl?: string
   irisStagingFeedUris?: Set<string> // serve via iris staging instead of the registered feed generator
   feedGenSkeletonTimeout: number
@@ -78,6 +86,25 @@ export interface ServerConfigValues {
   videoThumbnailUrlPattern?: string
   blobRateLimitBypassKey?: string
   blobRateLimitBypassHostname?: string
+  /**
+   * Hostnames of the PDSes whose `getBlob` redirects (such as to a presigned
+   * S3 URL) `/blob/` answers with a 307 to the same location, instead of
+   * following them and streaming the blob: "pds.example.com", or
+   * ".example.com" for its subdomains. List only PDSes that meet both of
+   * these requirements:
+   *
+   * - You trust them. A listed PDS can make `/blob/` redirect anywhere (an
+   *   open redirect).
+   * - They answer a HEAD to `getBlob` without redirecting it. A HEAD to
+   *   `/blob/` is sent to a listed PDS as a HEAD (and to any other PDS as a
+   *   GET), as the URL it redirects a GET to may only accept a GET. A listed
+   *   PDS that answers a HEAD 404 or 405 makes `/blob/` answer every HEAD for
+   *   its blobs 404. `@atproto/pds` answers a HEAD from the blob's metadata.
+   *
+   * Enable this only once every consumer of `/blob/` follows redirects and
+   * checks the blob's CID itself.
+   */
+  blobRedirectDownstreamHostnames?: string[]
   // identity
   didPlcUrl: string
   handleResolveNameservers?: string[]
@@ -86,6 +113,7 @@ export interface ServerConfigValues {
   adminPasswords: string[]
   labelsFromIssuerDids?: DidString[]
   indexedAtEpoch?: Date
+  postViewCountsStartAt?: Date
   // misc/dev
   blobCacheLocation?: string
   eventProxyTrackingEndpoint?: string
@@ -102,6 +130,11 @@ export interface ServerConfigValues {
   visibilityTagRankPrefix: string
   // notifications
   notificationsDelayMs?: number
+  notificationsV2Algorithm?: NotificationsV2Algorithm
+  notificationsV2MinRawLimit: number
+  notificationsV2MaxRawItems: number
+  notificationsV2MaxFetches: number
+  notificationsV2MaxGroupItemsWithRelatedViews: number
   // client config
   clientCheckEmailConfirmed?: boolean
   topicsEnabled?: boolean
@@ -117,7 +150,6 @@ export interface ServerConfigValues {
   kws?: KwsConfig
   debugFieldAllowedDids: Set<string>
   draftsLimit: number
-  searchV2OverrideHeader?: string
 }
 
 export class ServerConfig {
@@ -134,11 +166,35 @@ export class ServerConfig {
     assert(isDidString(serverDid))
     const envPort = parseInt(process.env.BSKY_PORT || '', 10)
     const port = isNaN(envPort) ? 2584 : envPort
+    const httpDrainTimeoutMs = process.env.BSKY_HTTP_DRAIN_TIMEOUT_MS
+      ? Number(process.env.BSKY_HTTP_DRAIN_TIMEOUT_MS)
+      : SECOND
+    assert(
+      Number.isInteger(httpDrainTimeoutMs) && httpDrainTimeoutMs > 0,
+      'invalid BSKY_HTTP_DRAIN_TIMEOUT_MS',
+    )
     const didPlcUrl = process.env.BSKY_DID_PLC_URL || 'http://localhost:2582'
     const alternateAudienceDids = envList(process.env.BSKY_ALT_AUDIENCE_DIDS)
     assert(alternateAudienceDids.every(isDidString))
     const entrywayJwtPublicKeyHex =
       process.env.BSKY_ENTRYWAY_JWT_PUBLIC_KEY_HEX || undefined
+    const bsgJwtSecret = process.env.BSKY_BSG_JWT_SECRET || undefined
+    const internalServiceSecrets = process.env.BSKY_INTERNAL_SERVICE_SECRETS
+      ? (JSON.parse(process.env.BSKY_INTERNAL_SERVICE_SECRETS) as Record<
+          string,
+          string
+        >)
+      : undefined
+    assert(
+      bsgJwtSecret == null || Buffer.byteLength(bsgJwtSecret, 'utf8') >= 32,
+      'BSKY_BSG_JWT_SECRET must be generated from at least 32 random bytes (minimum key length: 32 bytes)',
+    )
+    for (const [name, secret] of Object.entries(internalServiceSecrets ?? {})) {
+      assert(
+        Buffer.byteLength(secret, 'utf8') >= 32,
+        `BSKY_INTERNAL_SERVICE_SECRETS secret for ${name} must be generated from at least 32 random bytes (minimum key length: 32 bytes)`,
+      )
+    }
     let liveNowConfig: LiveNowConfig | undefined
     if (process.env.BSKY_LIVE_NOW_CONFIG) {
       try {
@@ -165,20 +221,26 @@ export class ServerConfig {
     const videoThumbnailUrlPattern =
       process.env.BSKY_VIDEO_THUMBNAIL_URL_PATTERN
     const blobCacheLocation = process.env.BSKY_BLOB_CACHE_LOC
-    const searchUrl =
-      process.env.BSKY_SEARCH_URL ||
-      process.env.BSKY_SEARCH_ENDPOINT ||
-      undefined
+    const searchUrl = process.env.BSKY_SEARCH_URL || undefined
+    // bsky.Service hosts that serve SearchActorsTypeahead in place of the
+    // Search service, for requests with the TypeaheadServiceEnable gate on
+    const typeaheadUrls = envList(process.env.BSKY_TYPEAHEAD_URL)
+    // Prohibited search terms CSV, applied only on the typeahead service path
+    const typeaheadProhibitedTermsFile =
+      process.env.BSKY_TYPEAHEAD_PROHIBITED_TERMS_FILE || undefined
     const searchTagsHide = new Set(envList(process.env.BSKY_SEARCH_TAGS_HIDE))
     const searchTagsHideAll = new Set(
       envList(process.env.BSKY_SEARCH_TAGS_HIDE_ALL),
     )
     const suggestionsUrl = process.env.BSKY_SUGGESTIONS_URL || undefined
     const suggestionsApiKey = process.env.BSKY_SUGGESTIONS_API_KEY || undefined
-    const topicsUrl = process.env.BSKY_TOPICS_URL || undefined
-    const topicsApiKey = process.env.BSKY_TOPICS_API_KEY
+    const atmosphereExploreTabService =
+      process.env.BSKY_ATMOSPHERE_EXPLORE_TAB_SERVICE || undefined
     const irisUrl = process.env.BSKY_IRIS_URL || undefined
-    const irisFeedUris = new Set(envList(process.env.BSKY_IRIS_FEED_URIS))
+    const bskyFeedgenDids = new Set(
+      envList(process.env.BSKY_FEEDGEN_DIDS).filter(isDidString),
+    )
+    const irisApiKey = process.env.BSKY_IRIS_API_KEY || undefined
     const irisStagingUrl = process.env.BSKY_IRIS_STAGING_URL || undefined
     const irisStagingFeedUris = new Set(
       envList(process.env.BSKY_IRIS_STAGING_FEED_URIS),
@@ -224,6 +286,11 @@ export class ServerConfig {
     const rolodexIgnoreBadTls =
       process.env.BSKY_ROLODEX_IGNORE_BAD_TLS === 'true'
     assert(rolodexHttpVersion === '1.1' || rolodexHttpVersion === '2')
+    const externalRecordsSafeDomains = envList(
+      process.env.BSKY_EXTERNAL_RECORDS_SAFE_DOMAINS,
+    )
+      .map((value) => value.trim())
+      .filter(Boolean)
     const blobRateLimitBypassKey =
       process.env.BSKY_BLOB_RATE_LIMIT_BYPASS_KEY || undefined
     // single domain would be e.g. "mypds.com", subdomains are supported with a leading dot e.g. ".mypds.com"
@@ -233,6 +300,18 @@ export class ServerConfig {
       !blobRateLimitBypassKey || blobRateLimitBypassHostname,
       'must specify a hostname when using a blob rate limit bypass key',
     )
+    // e.g. "pds.example.com", or ".example.com" for its subdomains
+    const blobRedirectDownstreamHostnames = envList(
+      process.env.BSKY_BLOB_REDIRECT_DOWNSTREAM_HOSTNAMES,
+    )
+      .map((value) => value.trim().toLowerCase())
+      .filter(Boolean)
+    for (const hostname of blobRedirectDownstreamHostnames) {
+      assert(
+        /^\.?[a-z0-9-]+(\.[a-z0-9-]+)*$/.test(hostname),
+        `invalid hostname in BSKY_BLOB_REDIRECT_DOWNSTREAM_HOSTNAMES: ${hostname}`,
+      )
+    }
     const adminPasswords = envList(
       process.env.BSKY_ADMIN_PASSWORDS || process.env.BSKY_ADMIN_PASSWORD,
     )
@@ -256,6 +335,7 @@ export class ServerConfig {
       !indexedAtEpoch || !isNaN(indexedAtEpoch.getTime()),
       'invalid BSKY_INDEXED_AT_EPOCH',
     )
+    const postViewCountsStartAt = envDate('BSKY_POST_VIEW_COUNTS_START_AT')
     const bigThreadUris = new Set(envList(process.env.BSKY_BIG_THREAD_URIS))
     const bigThreadDepth = process.env.BSKY_BIG_THREAD_DEPTH
       ? parseInt(process.env.BSKY_BIG_THREAD_DEPTH || '', 10)
@@ -277,6 +357,49 @@ export class ServerConfig {
     const notificationsDelayMs = process.env.BSKY_NOTIFICATIONS_DELAY_MS
       ? parseInt(process.env.BSKY_NOTIFICATIONS_DELAY_MS || '', 10)
       : 0
+    const notificationsV2Algorithm =
+      process.env.BSKY_NOTIFICATIONS_V2_ALGORITHM === 'algoLookback'
+        ? 'algoLookback'
+        : 'algoGravity'
+    const notificationsV2MinRawLimit = process.env
+      .BSKY_NOTIFICATIONS_V2_MIN_RAW_LIMIT
+      ? parseInt(process.env.BSKY_NOTIFICATIONS_V2_MIN_RAW_LIMIT, 10)
+      : 300
+    assert(
+      Number.isInteger(notificationsV2MinRawLimit),
+      'invalid BSKY_NOTIFICATIONS_V2_MIN_RAW_LIMIT',
+    )
+    const notificationsV2MaxRawItems = process.env
+      .BSKY_NOTIFICATIONS_V2_MAX_RAW_ITEMS
+      ? parseInt(process.env.BSKY_NOTIFICATIONS_V2_MAX_RAW_ITEMS, 10)
+      : 3000
+    assert(
+      Number.isInteger(notificationsV2MaxRawItems),
+      'invalid BSKY_NOTIFICATIONS_V2_MAX_RAW_ITEMS',
+    )
+    assert(
+      notificationsV2MinRawLimit <= notificationsV2MaxRawItems,
+      'notificationsV2MinRawLimit must not exceed notificationsV2MaxRawItems',
+    )
+    const notificationsV2MaxFetches = process.env
+      .BSKY_NOTIFICATIONS_V2_MAX_FETCHES
+      ? parseInt(process.env.BSKY_NOTIFICATIONS_V2_MAX_FETCHES, 10)
+      : 3
+    assert(
+      Number.isInteger(notificationsV2MaxFetches),
+      'invalid BSKY_NOTIFICATIONS_V2_MAX_FETCHES',
+    )
+    const notificationsV2MaxGroupItemsWithRelatedViews = process.env
+      .BSKY_NOTIFICATIONS_V2_MAX_GROUP_ITEMS_WITH_RELATED_VIEWS
+      ? parseInt(
+          process.env.BSKY_NOTIFICATIONS_V2_MAX_GROUP_ITEMS_WITH_RELATED_VIEWS,
+          10,
+        )
+      : 10
+    assert(
+      Number.isInteger(notificationsV2MaxGroupItemsWithRelatedViews),
+      'invalid BSKY_NOTIFICATIONS_V2_MAX_GROUP_ITEMS_WITH_RELATED_VIEWS',
+    )
 
     const disableSsrfProtection = process.env.BSKY_DISABLE_SSRF_PROTECTION
       ? process.env.BSKY_DISABLE_SSRF_PROTECTION === 'true'
@@ -356,17 +479,17 @@ export class ServerConfig {
       ? parseInt(process.env.BSKY_DRAFTS_LIMIT || '', 10)
       : 500
 
-    const searchV2OverrideHeader =
-      process.env.BSKY_SEARCH_V2_OVERRIDE_HEADER || undefined
-
     return new ServerConfig({
       version,
       debugMode,
       port,
+      httpDrainTimeoutMs,
       publicUrl,
       serverDid,
       alternateAudienceDids,
       entrywayJwtPublicKeyHex,
+      bsgJwtSecret,
+      internalServiceSecrets,
       liveNowConfig,
       etcdHosts,
       dataplaneUrls,
@@ -374,14 +497,16 @@ export class ServerConfig {
       dataplaneHttpVersion,
       dataplaneIgnoreBadTls,
       searchUrl,
+      typeaheadUrls,
+      typeaheadProhibitedTermsFile,
       searchTagsHide,
       searchTagsHideAll,
       suggestionsUrl,
       suggestionsApiKey,
-      topicsUrl,
-      topicsApiKey,
+      atmosphereExploreTabService,
       irisUrl,
-      irisFeedUris,
+      bskyFeedgenDids,
+      irisApiKey,
       irisStagingUrl,
       irisStagingFeedUris,
       feedGenSkeletonTimeout,
@@ -404,8 +529,10 @@ export class ServerConfig {
       rolodexApiKey,
       rolodexHttpVersion,
       rolodexIgnoreBadTls,
+      externalRecordsSafeDomains,
       blobRateLimitBypassKey,
       blobRateLimitBypassHostname,
+      blobRedirectDownstreamHostnames,
       adminPasswords,
       modServiceDid,
       eventProxyTrackingEndpoint,
@@ -414,6 +541,7 @@ export class ServerConfig {
       clientCheckEmailConfirmed,
       topicsEnabled,
       indexedAtEpoch,
+      postViewCountsStartAt,
       bigThreadUris,
       bigThreadDepth,
       maxThreadDepth,
@@ -423,6 +551,11 @@ export class ServerConfig {
       visibilityTagHide,
       visibilityTagRankPrefix,
       notificationsDelayMs,
+      notificationsV2Algorithm,
+      notificationsV2MinRawLimit,
+      notificationsV2MaxRawItems,
+      notificationsV2MaxFetches,
+      notificationsV2MaxGroupItemsWithRelatedViews,
       disableSsrfProtection,
       proxyAllowHTTP2,
       proxyConnectTimeout,
@@ -434,7 +567,6 @@ export class ServerConfig {
       kws,
       debugFieldAllowedDids,
       draftsLimit,
-      searchV2OverrideHeader,
       ...noUndefinedVals(overrides ?? {}),
     })
   }
@@ -459,6 +591,10 @@ export class ServerConfig {
     return this.assignedPort || this.cfg.port
   }
 
+  get httpDrainTimeoutMs() {
+    return this.cfg.httpDrainTimeoutMs ?? SECOND
+  }
+
   get publicUrl() {
     return this.cfg.publicUrl
   }
@@ -473,6 +609,14 @@ export class ServerConfig {
 
   get entrywayJwtPublicKeyHex() {
     return this.cfg.entrywayJwtPublicKeyHex
+  }
+
+  get bsgJwtSecret() {
+    return this.cfg.bsgJwtSecret
+  }
+
+  get internalServiceSecrets() {
+    return this.cfg.internalServiceSecrets
   }
 
   get liveNowConfig() {
@@ -548,6 +692,14 @@ export class ServerConfig {
     return this.cfg.searchUrl
   }
 
+  get typeaheadUrls() {
+    return this.cfg.typeaheadUrls ?? []
+  }
+
+  get typeaheadProhibitedTermsFile() {
+    return this.cfg.typeaheadProhibitedTermsFile
+  }
+
   get searchTagsHide() {
     return this.cfg.searchTagsHide
   }
@@ -564,20 +716,20 @@ export class ServerConfig {
     return this.cfg.suggestionsApiKey
   }
 
-  get topicsUrl() {
-    return this.cfg.topicsUrl
-  }
-
-  get topicsApiKey() {
-    return this.cfg.topicsApiKey
+  get atmosphereExploreTabService() {
+    return this.cfg.atmosphereExploreTabService
   }
 
   get irisUrl() {
     return this.cfg.irisUrl
   }
 
-  get irisFeedUris() {
-    return this.cfg.irisFeedUris
+  get bskyFeedgenDids() {
+    return this.cfg.bskyFeedgenDids
+  }
+
+  get irisApiKey() {
+    return this.cfg.irisApiKey
   }
 
   get irisStagingUrl() {
@@ -610,6 +762,10 @@ export class ServerConfig {
 
   get blobRateLimitBypassHostname() {
     return this.cfg.blobRateLimitBypassHostname
+  }
+
+  get blobRedirectDownstreamHostnames(): string[] {
+    return this.cfg.blobRedirectDownstreamHostnames ?? []
   }
 
   get didPlcUrl() {
@@ -660,6 +816,10 @@ export class ServerConfig {
     return this.cfg.indexedAtEpoch
   }
 
+  get postViewCountsStartAt() {
+    return this.cfg.postViewCountsStartAt
+  }
+
   get bigThreadUris() {
     return this.cfg.bigThreadUris
   }
@@ -694,6 +854,26 @@ export class ServerConfig {
 
   get notificationsDelayMs() {
     return this.cfg.notificationsDelayMs ?? 0
+  }
+
+  get notificationsV2Algorithm(): NotificationsV2Algorithm {
+    return this.cfg.notificationsV2Algorithm ?? 'algoGravity'
+  }
+
+  get notificationsV2MinRawLimit(): number {
+    return this.cfg.notificationsV2MinRawLimit
+  }
+
+  get notificationsV2MaxRawItems(): number {
+    return this.cfg.notificationsV2MaxRawItems
+  }
+
+  get notificationsV2MaxFetches(): number {
+    return this.cfg.notificationsV2MaxFetches
+  }
+
+  get notificationsV2MaxGroupItemsWithRelatedViews(): number {
+    return this.cfg.notificationsV2MaxGroupItemsWithRelatedViews
   }
 
   get disableSsrfProtection(): boolean {
@@ -740,14 +920,25 @@ export class ServerConfig {
     return this.cfg.draftsLimit
   }
 
-  get searchV2OverrideHeader() {
-    return this.cfg.searchV2OverrideHeader
+  get externalRecordsSafeDomains() {
+    return this.cfg.externalRecordsSafeDomains ?? []
   }
 }
 
 function envList(str: string | undefined): string[] {
   if (str === undefined || str.length === 0) return []
   return str.split(',')
+}
+
+function envDate(name: string): Date | undefined {
+  const str = process.env[name]
+  if (!str) return undefined
+  const date = new Date(str)
+  if (isNaN(date.getTime())) {
+    log.warn({ name }, 'Invalid date environment variable')
+    return undefined
+  }
+  return date
 }
 
 function isLiveNowConfig(data: any): data is LiveNowConfig {

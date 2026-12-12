@@ -1,5 +1,6 @@
 import type { SendMailOptions, Transporter } from 'nodemailer'
 import { htmlToText } from 'nodemailer-html-to-text'
+import type { HandleString } from '@atproto/syntax'
 import type { BrandingConfig, EmailConfig } from '../config/index.js'
 import { mailerLogger } from '../logger.js'
 import * as templates from './templates.js'
@@ -20,11 +21,13 @@ export class ServerMailer {
     public readonly transporter: Transporter,
     private readonly email: EmailConfig | null,
     branding: BrandingConfig,
+    oauthIssuer: string,
   ) {
     transporter.use('compile', htmlToText())
 
     this.config = {
       serviceName: branding.name ?? 'Bluesky',
+      oauthIssuer: oauthIssuer,
       homeUrl:
         branding.links?.find((link) => link.rel === 'canonical')?.href ??
         DEFAULT_HOME_URL,
@@ -41,7 +44,7 @@ export class ServerMailer {
   ) {
     // @TODO (later) handle locale in the template
     await this.sendTemplate('resetPassword', params, {
-      subject: 'Password Reset Requested',
+      subject: this.codeSubject('password reset', params.token),
       ...mailOpts,
     })
   }
@@ -52,7 +55,7 @@ export class ServerMailer {
   ) {
     // @TODO (later) handle locale in the template
     await this.sendTemplate('deleteAccount', params, {
-      subject: 'Account Deletion Requested',
+      subject: this.codeSubject('account deletion', params.token),
       ...mailOpts,
     })
   }
@@ -63,7 +66,7 @@ export class ServerMailer {
   ) {
     // @TODO (later) handle locale in the template
     await this.sendTemplate('confirmEmail', params, {
-      subject: 'Email Confirmation',
+      subject: this.codeSubject('email confirmation', params.token),
       ...mailOpts,
     })
   }
@@ -74,16 +77,43 @@ export class ServerMailer {
   ) {
     // @TODO (later) handle locale in the template
     await this.sendTemplate('updateEmail', params, {
-      subject: 'Email Update Requested',
+      subject: this.codeSubject('email update', params.token),
       ...mailOpts,
     })
   }
 
+  async sendSignInAuthFactor(
+    params: { token: string; handle: HandleString | null; locale?: string },
+    mailOpts: SendMailOptions,
+  ) {
+    // @TODO (later) handle locale in the template
+    await this.sendTemplate(
+      'signInAuthFactor',
+      {
+        ...params,
+        changePasswordUrl: new URL(
+          '/.well-known/change-password',
+          this.config.oauthIssuer,
+        ).toString(),
+      },
+      {
+        subject: this.codeSubject('sign-in', params.token),
+        ...mailOpts,
+      },
+    )
+  }
+
   async sendPlcOperation(params: { token: string }, mailOpts: SendMailOptions) {
     await this.sendTemplate('plcOperation', params, {
-      subject: 'PLC Update Operation Requested',
+      subject: this.codeSubject('PLC update', params.token),
       ...mailOpts,
     })
+  }
+
+  // @NOTE a plain "Your X code is Y" subject lets mail clients such as Gmail
+  // recognize the one-time code and offer to copy it.
+  private codeSubject(purpose: string, token: string): string {
+    return `Your ${this.config.serviceName} ${purpose} code is ${token}`
   }
 
   private async sendTemplate<K extends keyof typeof templates>(

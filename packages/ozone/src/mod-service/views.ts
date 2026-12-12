@@ -2,28 +2,30 @@ import { sql } from 'kysely'
 import { chunkArray, dedupeStrs } from '@atproto/common'
 import type { Keypair } from '@atproto/crypto'
 import type { IdResolver } from '@atproto/identity'
+import type { Client } from '@atproto/lex-client'
 import {
-  type AtIdentifierString,
-  type AtUriString,
   type BlobRef,
-  type Client,
-  type DatetimeString,
-  type DidString,
-  type HandleString,
   type LexMap,
-  type NsidString,
-  type Un$Typed,
-  type UriString,
-  currentDatetimeString,
   getBlobCidString,
   getBlobMime,
   getBlobSize,
   isBlobRef,
+} from '@atproto/lex-data'
+import {
+  type AtIdentifierString,
+  type AtUriString,
+  type DatetimeString,
+  type DidString,
+  type HandleString,
+  type NsidString,
+  type Un$Typed,
+  type UriString,
+  currentDatetimeString,
   isDatetimeString,
   isDidString,
   isHandleString,
   toDatetimeString,
-} from '@atproto/lex'
+} from '@atproto/lex-schema'
 import { AtUri, INVALID_HANDLE, normalizeDatetimeAlways } from '@atproto/syntax'
 import type { Database } from '../db/index.js'
 import type { LabelRow } from '../db/schema/label.js'
@@ -36,7 +38,9 @@ import {
 } from './status.js'
 import {
   CHAT_CONVO_COLLECTION,
+  CHAT_MESSAGE_COLLECTION,
   type ModSubject,
+  messageStatusKey,
   subjectFromEventRow,
   subjectFromStatusRow,
 } from './subject.js'
@@ -69,6 +73,15 @@ export type AuthHeaders = {
 }
 
 export class ModerationViews {
+  private accountInfosByDids = new Map<
+    string,
+    Promise<Map<string, com.atproto.admin.defs.AccountView>>
+  >()
+  private subjectStatusesBySubjects = new Map<
+    string,
+    Promise<Map<string, ModerationSubjectStatusRowWithHandle>>
+  >()
+
   constructor(
     private db: Database,
     private signingKey: Keypair,
@@ -83,12 +96,25 @@ export class ModerationViews {
     dids: DidString[],
   ): Promise<Map<string, com.atproto.admin.defs.AccountView>> {
     if (dids.length === 0) return new Map()
+    const uniqueDids = dedupeStrs(dids).sort()
+    const cacheKey = uniqueDids.join('\0')
+    const cached = this.accountInfosByDids.get(cacheKey)
+    if (cached) return cached
+
+    const request = this.fetchAccountInfosByDid(uniqueDids)
+    this.accountInfosByDids.set(cacheKey, request)
+    return request
+  }
+
+  private async fetchAccountInfosByDid(
+    dids: DidString[],
+  ): Promise<Map<string, com.atproto.admin.defs.AccountView>> {
     const auth = await this.appviewAuth(com.atproto.admin.getAccountInfos.$lxm)
     if (!auth) return new Map()
     try {
       const body = await this.appviewClient.call(
         com.atproto.admin.getAccountInfos,
-        { dids: dedupeStrs(dids) },
+        { dids },
         auth,
       )
       return body.infos.reduce((acc, cur) => {
@@ -160,6 +186,7 @@ export class ModerationViews {
       tools.ozone.moderation.defs.modEventMuteReporter.$isTypeOf(event) ||
       tools.ozone.moderation.defs.modEventTakedown.$isTypeOf(event) ||
       tools.ozone.moderation.defs.modEventLabel.$isTypeOf(event) ||
+      tools.ozone.moderation.defs.modEventTag.$isTypeOf(event) ||
       tools.ozone.moderation.defs.modEventMute.$isTypeOf(event)
     ) {
       event.durationInHours = row.durationInHours ?? undefined
@@ -190,13 +217,7 @@ export class ModerationViews {
 
       event.strikeCount = ifNumber(row.strikeCount)
       event.severityLevel = ifString(row.severityLevel)
-
-      if (
-        tools.ozone.moderation.defs.modEventTakedown.$isTypeOf(event) ||
-        tools.ozone.moderation.defs.modEventEmail.$isTypeOf(event)
-      ) {
-        event.strikeExpiresAt = ifDatetime(row.strikeExpiresAt)
-      }
+      event.strikeExpiresAt = ifDatetime(row.strikeExpiresAt)
     }
 
     if (tools.ozone.moderation.defs.modEventTakedown.$isTypeOf(event)) {
@@ -237,6 +258,12 @@ export class ModerationViews {
     if (tools.ozone.moderation.defs.modEventReport.$isTypeOf(event)) {
       event.isReporterMuted = !!meta.isReporterMuted
       event.reportType = ifString(meta.reportType)!
+      event.appealSubmittedBy = isDidString(meta.appealSubmittedBy)
+        ? meta.appealSubmittedBy
+        : undefined
+      event.appealActionType = ifString(meta.appealActionType)
+      event.appealActionId = ifNumber(meta.appealActionId)
+      event.appealLabel = ifString(meta.appealLabel)
     }
 
     if (tools.ozone.moderation.defs.modEventEmail.$isTypeOf(event)) {
@@ -365,6 +392,12 @@ export class ModerationViews {
     })
     if (res.success) return res.body
     if (res.error !== 'RecordNotFound') return null
+
+    // An edited post no longer has its earlier CIDs, in the AppView or in the
+    // repo, so look a reported version up in the post's version history.
+    const version = await this.fetchPostVersion(params)
+    if (version) return version
+
     // @NOTE we only support dids (lexicon defines AtIdentifierString)
     if (!isDidString(params.repo)) return null
 
@@ -384,6 +417,26 @@ export class ModerationViews {
     } catch (error) {
       return null
     }
+  }
+
+  async fetchPostVersion(
+    params: com.atproto.repo.getRecord.$Params,
+  ): Promise<com.atproto.repo.getRecord.$OutputBody | null> {
+    const { repo, collection, rkey, cid } = params
+    if (!cid || collection !== app.bsky.feed.post.$type) return null
+    const uri = AtUri.make(repo, collection, rkey).toString()
+    const res = await this.appviewClient.xrpcSafe(
+      app.bsky.feed.getPostVersions,
+      {
+        params: { uri },
+        ...(await this.appviewAuth(app.bsky.feed.getPostVersions.$lxm)),
+      },
+    )
+    // Also covers AppViews that don't implement post versions yet.
+    if (!res.success) return null
+    const version = res.body.versions.find((v) => v.cid === cid)
+    if (!version) return null
+    return { uri: version.uri, cid: version.cid, value: version.record }
   }
 
   async fetchRecords(
@@ -482,34 +535,37 @@ export class ModerationViews {
         this.getExternalLabels(subjectUris, labelers),
       ])
 
-    await Promise.all(
-      Array.from(records.entries()).map(async ([uri, record]) => {
-        const selfLabels = getSelfLabels({
-          uri: record.uri,
-          cid: record.cid,
-          record: record.value,
-        })
-
-        const status = subjectStatusesResult.get(uri)
-        const blobs = await this.blob(findBlobRefs(record.value))
-
-        results.set(uri, {
-          ...record,
-          blobs,
-          moderation: {
-            ...record.moderation,
-            subjectStatus: status
-              ? this.formatSubjectStatus(status)
-              : undefined,
-          },
-          labels: [
-            ...(localLabels.get(uri) || []),
-            ...selfLabels,
-            ...(externalLabels.get(uri) || []),
-          ],
-        })
-      }),
+    const blobsByUri = await this.blobs(
+      new Map(
+        Array.from(records, ([uri, record]) => [
+          uri,
+          findBlobRefs(record.value),
+        ]),
+      ),
     )
+
+    for (const [uri, record] of records) {
+      const selfLabels = getSelfLabels({
+        uri: record.uri,
+        cid: record.cid,
+        record: record.value,
+      })
+
+      const status = subjectStatusesResult.get(uri)
+      results.set(uri, {
+        ...record,
+        blobs: blobsByUri.get(uri) ?? [],
+        moderation: {
+          ...record.moderation,
+          subjectStatus: status ? this.formatSubjectStatus(status) : undefined,
+        },
+        labels: [
+          ...(localLabels.get(uri) || []),
+          ...selfLabels,
+          ...(externalLabels.get(uri) || []),
+        ],
+      })
+    }
 
     return results
   }
@@ -596,41 +652,61 @@ export class ModerationViews {
   async blob(
     blobs: BlobRef[],
   ): Promise<tools.ozone.moderation.defs.BlobView[]> {
-    if (!blobs.length) return []
+    return (await this.blobs(new Map([['blobs', blobs]]))).get('blobs') ?? []
+  }
+
+  private async blobs(
+    blobsByKey: Map<string, BlobRef[]>,
+  ): Promise<Map<string, tools.ozone.moderation.defs.BlobView[]>> {
+    const allBlobs = Array.from(blobsByKey.values()).flat()
+    const cids = dedupeStrs(
+      allBlobs.map(getBlobCidString).filter((cid) => cid !== undefined),
+    )
+    if (!cids.length) return new Map()
+
     const { ref } = this.db.db.dynamic
     const modStatusResults = await moderationSubjectStatusQueryBuilder(
       this.db.db,
     )
-      .where(
-        sql<boolean>`${ref(
-          'moderation_subject_status.blobCids',
-        )} @> ${JSON.stringify(blobs.map(getBlobCidString))}`,
+      .where((eb) =>
+        eb.or(
+          cids.map(
+            (cid) =>
+              sql<boolean>`${ref(
+                'moderation_subject_status.blobCids',
+              )} @> ${JSON.stringify([cid])}`,
+          ),
+        ),
       )
-      .executeTakeFirst()
+      .execute()
 
-    const statusByCid = (modStatusResults?.blobCids || [])?.reduce(
-      (acc, cur) => Object.assign(acc, { [cur]: modStatusResults }),
-      {},
-    )
     // Intentionally missing details field, since we don't have any on appview.
     // We also don't know when the blob was created, so we use a canned creation time.
     const unknownTime = toDatetimeString(0)
-    return blobs.map((blob) => {
-      const cid = getBlobCidString(blob)
-      const subjectStatus = statusByCid[cid]
-        ? this.formatSubjectStatus(statusByCid[cid])
-        : undefined
+    return new Map(
+      Array.from(blobsByKey, ([key, blobs]) => {
+        const requestedCids = dedupeStrs(
+          blobs.map(getBlobCidString).filter((cid) => cid !== undefined),
+        )
+        const status = modStatusResults.find((row) =>
+          requestedCids.every((cid) => row.blobCids?.includes(cid)),
+        )
+        const subjectStatus = status
+          ? this.formatSubjectStatus({ ...status, handle: null })
+          : undefined
 
-      return {
-        cid,
-        mimeType: getBlobMime(blob),
-        size: getBlobSize(blob) ?? 0,
-        createdAt: unknownTime,
-        moderation: {
-          subjectStatus,
-        },
-      }
-    })
+        return [
+          key,
+          blobs.map((blob): tools.ozone.moderation.defs.BlobView => ({
+            cid: getBlobCidString(blob),
+            mimeType: getBlobMime(blob),
+            size: getBlobSize(blob) ?? 0,
+            createdAt: unknownTime,
+            moderation: { subjectStatus },
+          })),
+        ]
+      }),
+    )
   }
 
   async labels(
@@ -683,7 +759,65 @@ export class ModerationViews {
     subjects: (UriString | AtUri)[],
   ): Promise<Map<string, ModerationSubjectStatusRowWithHandle>> {
     if (!subjects.length) return new Map()
+    const cacheKey = subjects
+      .map((subject) => subject.toString())
+      .sort()
+      .join('\0')
+    const cached = this.subjectStatusesBySubjects.get(cacheKey)
+    if (cached) return cached
 
+    const request = this.fetchSubjectStatus(subjects)
+    this.subjectStatusesBySubjects.set(cacheKey, request)
+    return request
+  }
+
+  async getMessageSubjectStatuses(
+    messages: { did: DidString; messageId: string; convoId: string }[],
+  ): Promise<Map<string, ModerationSubjectStatusRowWithHandle>> {
+    if (!messages.length) return new Map()
+    const unique = Array.from(
+      new Map(
+        messages.map((message) => [
+          messageStatusKey(message.did, message.messageId, message.convoId),
+          message,
+        ]),
+      ).values(),
+    )
+    const [rows, accounts] = await Promise.all([
+      moderationSubjectStatusQueryBuilder(this.db.db)
+        .where((eb) =>
+          eb.or(
+            unique.map((message) =>
+              eb.and([
+                eb('moderation_subject_status.did', '=', message.did),
+                eb(
+                  'moderation_subject_status.recordPath',
+                  '=',
+                  `${CHAT_MESSAGE_COLLECTION}/${message.messageId}`,
+                ),
+                eb('moderation_subject_status.convoId', '=', message.convoId),
+              ]),
+            ),
+          ),
+        )
+        .execute(),
+      this.getAccoutInfosByDid(unique.map((message) => message.did)),
+    ])
+    return new Map(
+      rows.map((row) => [
+        messageStatusKey(
+          row.did,
+          row.recordPath.slice(CHAT_MESSAGE_COLLECTION.length + 1),
+          row.convoId,
+        ),
+        { ...row, handle: accounts.get(row.did)?.handle ?? INVALID_HANDLE },
+      ]),
+    )
+  }
+
+  private async fetchSubjectStatus(
+    subjects: (UriString | AtUri)[],
+  ): Promise<Map<string, ModerationSubjectStatusRowWithHandle>> {
     const parsedSubjects = subjects.map((subject) =>
       getStatusIdentifierFromSubject(subject),
     )
@@ -700,7 +834,9 @@ export class ModerationViews {
                 '=',
                 sub.recordPath ?? '',
               ),
-              eb('moderation_subject_status.convoId', '=', sub.convoId),
+              ...(sub.recordPath.startsWith(`${CHAT_MESSAGE_COLLECTION}/`)
+                ? []
+                : [eb('moderation_subject_status.convoId', '=', sub.convoId)]),
             ]),
           ),
         ),
@@ -711,13 +847,19 @@ export class ModerationViews {
       this.getAccoutInfosByDid(parsedSubjects.map((s) => s.did)),
     ])
 
-    return new Map(
-      statusRes.map((row): [string, ModerationSubjectStatusRowWithHandle] => {
-        const subjectId = formatSubjectId(row.did, row.recordPath, row.convoId)
-        const handle = accountsByDid.get(row.did)?.handle ?? INVALID_HANDLE
-        return [subjectId, { ...row, handle }]
-      }),
-    )
+    const statusMap = new Map<string, ModerationSubjectStatusRowWithHandle>()
+    const ambiguous = new Set<string>()
+    for (const row of statusRes) {
+      const subjectId = formatSubjectId(row.did, row.recordPath, row.convoId)
+      const handle = accountsByDid.get(row.did)?.handle ?? INVALID_HANDLE
+      if (statusMap.has(subjectId)) {
+        statusMap.delete(subjectId)
+        ambiguous.add(subjectId)
+      } else if (!ambiguous.has(subjectId)) {
+        statusMap.set(subjectId, { ...row, handle })
+      }
+    }
+    return statusMap
   }
 
   formatSubjectStatus(
@@ -747,31 +889,6 @@ export class ModerationViews {
       subject: subjectFromStatusRow(
         status,
       ).lex() as tools.ozone.moderation.defs.SubjectStatusView['subject'],
-
-      // Explicitly typing to allow for easy manipulation (e.g. to strip from tests snapshots)
-      accountStats: tools.ozone.moderation.defs.accountStats.$build({
-        // account_events_stats
-        reportCount: status.reportCount ?? undefined,
-        appealCount: status.appealCount ?? undefined,
-        suspendCount: status.suspendCount ?? undefined,
-        takedownCount: status.takedownCount ?? undefined,
-        escalateCount: status.escalateCount ?? undefined,
-      }),
-
-      // Explicitly typing to allow for easy manipulation (e.g. to strip from tests snapshots)
-      recordsStats: tools.ozone.moderation.defs.recordsStats.$build({
-        // account_record_events_stats
-        totalReports: status.totalReports ?? undefined,
-        reportedCount: status.reportedCount ?? undefined,
-        escalatedCount: status.escalatedCount ?? undefined,
-        appealedCount: status.appealedCount ?? undefined,
-
-        // account_record_status_stats
-        subjectCount: status.subjectCount ?? undefined,
-        pendingCount: status.pendingCount ?? undefined,
-        processedCount: status.processedCount ?? undefined,
-        takendownCount: status.takendownCount ?? undefined,
-      }),
 
       accountStrike:
         status.strikeCount !== null || status.totalStrikeCount !== null
@@ -823,16 +940,13 @@ export class ModerationViews {
     const auth = await this.appviewAuth(app.bsky.actor.getProfiles.$lxm)
     if (!auth) return profiles
 
-    for (const actors of chunkArray(dids, 25)) {
-      const body = await this.appviewClient.call(
-        app.bsky.actor.getProfiles,
-        { actors },
-        auth,
-      )
-
-      body.profiles.forEach((profile) => {
-        profiles.set(profile.did, profile)
-      })
+    const bodies = await Promise.all(
+      chunkArray(dids, 25).map((actors) =>
+        this.appviewClient.call(app.bsky.actor.getProfiles, { actors }, auth),
+      ),
+    )
+    for (const body of bodies) {
+      for (const profile of body.profiles) profiles.set(profile.did, profile)
     }
 
     return profiles

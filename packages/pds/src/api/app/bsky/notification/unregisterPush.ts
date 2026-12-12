@@ -1,8 +1,8 @@
 import { getNotif } from '@atproto/identity'
-import { xrpc } from '@atproto/lex'
 import { InvalidRequestError, type Server } from '@atproto/xrpc-server'
 import type { AppContext } from '../../../../context.js'
 import { app } from '../../../../lexicons/index.js'
+import { throwIfLimitExceeded } from '../../../../pipethrough.js'
 import { getDidDoc } from '../util/resolver.js'
 
 export default function (server: Server, ctx: AppContext) {
@@ -14,7 +14,7 @@ export default function (server: Server, ctx: AppContext) {
       additional: [],
       authorize: () => {},
     }),
-    handler: async ({ auth, input: { body } }) => {
+    handler: async ({ auth, input: { body }, res }) => {
       const { serviceDid } = body
       const { did } = auth.credentials
 
@@ -32,23 +32,23 @@ export default function (server: Server, ctx: AppContext) {
       )
 
       if (bskyAppView.did === serviceDid) {
-        await bskyAppView.client.call(
-          app.bsky.notification.unregisterPush,
-          body,
-          { headers },
-        )
+        await bskyAppView.client
+          .call(app.bsky.notification.unregisterPush, body, { headers })
+          .catch((err: unknown) => {
+            throwIfLimitExceeded(res, err)
+            throw err
+          })
         return
       }
 
       const notifEndpoint = await getEndpoint(ctx, serviceDid)
 
-      await xrpc(notifEndpoint, app.bsky.notification.unregisterPush, {
-        validateRequest: ctx.cfg.service.devMode,
-        validateResponse: ctx.cfg.service.devMode,
-        strictResponseProcessing: ctx.cfg.service.devMode,
-        body,
-        headers,
-      })
+      await ctx
+        .safeClient(notifEndpoint)
+        .xrpc(app.bsky.notification.unregisterPush, {
+          body,
+          headers,
+        })
     },
   })
 }

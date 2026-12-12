@@ -2,11 +2,13 @@
 
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { linguiMacroSwcPlugin } from '@lingui/swc-plugin/options'
 import { lingui } from '@lingui/vite-plugin'
 import tailwindcss from '@tailwindcss/vite'
 import { tanstackRouter } from '@tanstack/router-plugin/vite'
 import react from '@vitejs/plugin-react-swc'
 import { defineConfig } from 'vite'
+import { ASSETS_ENDPOINT_PREFIX } from '@atproto/oauth-provider-api'
 import { bundleManifest } from '@atproto-labs/rolldown-plugin-bundle-manifest'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -17,6 +19,9 @@ const __dirname = dirname(fileURLToPath(import.meta.url))
  * link — or a refresh on one — falls through to the mock index instead of
  * reaching the router.
  *
+ * The rewrite carries the `base` prefix: this middleware runs before Vite's
+ * own base middleware, which strips it and 404s any URL without it.
+ *
  * @returns {import('vite').Plugin}
  */
 const mockAccountPaths = () => ({
@@ -26,7 +31,7 @@ const mockAccountPaths = () => ({
     server.middlewares.use((req, _res, next) => {
       const [pathname] = (req.url ?? '').split('?')
       if (pathname === '/account' || pathname.startsWith('/account/')) {
-        req.url = '/account-page.html'
+        req.url = `${ASSETS_ENDPOINT_PREFIX}/account-page.html`
       }
       next()
     })
@@ -34,6 +39,13 @@ const mockAccountPaths = () => ({
 })
 
 export default defineConfig({
+  // The built assets are served by the OAuth provider under a path prefix, not
+  // from the site root. Only the entry `<script>`/`<link>` URLs are rewritten
+  // to that prefix server-side; the inter-chunk imports and code-split CSS
+  // preloads are baked in at build time. Pinning `base` to the serving prefix
+  // makes those absolute URLs resolve to the assets endpoint instead of the
+  // origin root (where they would 404).
+  base: `${ASSETS_ENDPOINT_PREFIX}/`,
   resolve: {
     alias: {
       '#': resolve(__dirname, './src'),
@@ -50,7 +62,7 @@ export default defineConfig({
       generatedRouteTree: './src/routeTree.gen.ts',
     }),
     react({
-      plugins: [['@lingui/swc-plugin', {}]],
+      plugins: [linguiMacroSwcPlugin({}, { cwd: __dirname })],
     }),
     lingui({ cwd: __dirname }),
     tailwindcss(),

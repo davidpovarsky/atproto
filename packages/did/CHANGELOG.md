@@ -1,5 +1,25 @@
 # @atproto/did
 
+## 0.5.7
+
+### Patch Changes
+
+- [#6031](https://github.com/bluesky-social/atproto/pull/6031) [`209184e`](https://github.com/bluesky-social/atproto/commit/209184efa72fe60e6374bed5a8e9ad07bf9e0838) Thanks [@matthieusieben](https://github.com/matthieusieben)! - Add `extractKemKey()`, which returns the `#atproto_kem` verification method (a P-256 key, as `Multikey` or `EcdsaSecp256r1VerificationKey2019`) of an atproto DID document, and throws a `DidError` (`did-verification-method-not-found`) when none is present. Also export the `isAtprotoKemVerificationMethod()` guard, the `AtprotoKemVerificationMethod` type, and `ATPROTO_KEM_VERIFICATION_METHOD_TYPES` with its `SupportedAtprotoKemVerificationMethodType` type and `isAtprotoKemVerificationMethodType()` guard.
+
+- [#6031](https://github.com/bluesky-social/atproto/pull/6031) [`209184e`](https://github.com/bluesky-social/atproto/commit/209184efa72fe60e6374bed5a8e9ad07bf9e0838) Thanks [@matthieusieben](https://github.com/matthieusieben)! - Export `isAtprotoVerificationMethodType()` and the `DidVerificationMethod` type.
+
+## 0.5.6
+
+### Patch Changes
+
+- [#5556](https://github.com/bluesky-social/atproto/pull/5556) [`5019f55`](https://github.com/bluesky-social/atproto/commit/5019f5537317ee75ad4527db212bc27c3085fe67) Thanks [@dependabot](https://github.com/apps/dependabot)! - build(deps-dev): bump the dev-dependencies group across 1 directory with 25 updates
+
+## 0.5.5
+
+### Patch Changes
+
+- [#5488](https://github.com/bluesky-social/atproto/pull/5488) [`fe4087e`](https://github.com/bluesky-social/atproto/commit/fe4087ecb7a7cc53c7081c9f97d49121e5251c36) Thanks [@dependabot](https://github.com/apps/dependabot)! - Bump the dev-dependencies group across 1 directory with 30 updates
+
 ## 0.5.4
 
 ### Patch Changes
