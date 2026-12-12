@@ -42,6 +42,10 @@ export async function initChatTables(pool: ChatQuery): Promise<void> {
       request_push BOOLEAN NOT NULL DEFAULT TRUE
     );
 
+    ALTER TABLE torah_appview.chat_member ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'accepted'
+      CHECK (status IN ('request', 'accepted'));
+    CREATE INDEX IF NOT EXISTS idx_chat_member_status ON torah_appview.chat_member(did, status, convo_id);
+
     CREATE TABLE IF NOT EXISTS torah_appview.chat_message (
       id TEXT PRIMARY KEY,
       convo_id TEXT NOT NULL REFERENCES torah_appview.chat_convo(id) ON DELETE CASCADE,
@@ -124,6 +128,21 @@ export async function initChatTables(pool: ChatQuery): Promise<void> {
       END IF;
     END $$;
 
+    DO $$ BEGIN
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'torah_appview.chat_event'::regclass AND conname = 'chat_event_kind_check'
+          AND pg_get_constraintdef(oid) LIKE '%logAcceptConvo%'
+      ) THEN
+        ALTER TABLE torah_appview.chat_event DROP CONSTRAINT IF EXISTS chat_event_kind_check;
+        ALTER TABLE torah_appview.chat_event ADD CONSTRAINT chat_event_kind_check CHECK (kind IN (
+          'logBeginConvo', 'logCreateMessage', 'logReadConvo', 'logMuteConvo',
+          'logUnmuteConvo', 'logLeaveConvo', 'logDeleteMessage', 'logAddReaction',
+          'logRemoveReaction', 'logAcceptConvo'
+        ));
+      END IF;
+    END $$;
+
     CREATE INDEX IF NOT EXISTS idx_chat_event_convo ON torah_appview.chat_event(convo_id);
     CREATE INDEX IF NOT EXISTS idx_chat_message_page ON torah_appview.chat_message(convo_id, sent_at DESC, id DESC) WHERE deleted = FALSE;
     CREATE INDEX IF NOT EXISTS idx_chat_convo_page ON torah_appview.chat_convo(updated_at DESC, id DESC);
@@ -189,6 +208,7 @@ async function nextChatRevision(transaction: ChatQuery): Promise<string> {
 
 type ChatEventKind =
   | 'logBeginConvo'
+  | 'logAcceptConvo'
   | 'logCreateMessage'
   | 'logReadConvo'
   | 'logMuteConvo'
@@ -562,7 +582,7 @@ async function buildConvoView(pool: any, convoId: string, callerDid: string) {
   const convo = convoRes.rows[0]
 
   const membersRes = await pool.query(
-    'SELECT did, last_read_message_id, muted FROM torah_appview.chat_member WHERE convo_id = $1 AND NOT EXISTS (SELECT 1 FROM torah_appview.chat_deleted_account WHERE did = $2)',
+    'SELECT did, last_read_message_id, muted, status FROM torah_appview.chat_member WHERE convo_id = $1 AND NOT EXISTS (SELECT 1 FROM torah_appview.chat_deleted_account WHERE did = $2)',
     [convoId, callerDid],
   )
   const callerMember = membersRes.rows.find((m: any) => m.did === callerDid)
@@ -622,7 +642,7 @@ async function buildConvoView(pool: any, convoId: string, callerDid: string) {
     members: memberProfiles,
     lastMessage: lastMessageView,
     muted: callerMember?.muted ?? false,
-    status: 'accepted',
+    status: callerMember.status,
     unreadCount,
     kind,
   }
@@ -633,17 +653,15 @@ export type UnreadCounts = {
   unreadRequestConvos: number
 }
 
-/** Count unread conversations using the accepted-only legacy chat model. */
+/** Count each actor's unread accepted and request conversations independently. */
 export async function getUnreadCounts(
   pool: ChatQuery,
   callerDid: string,
   includeGroupChats = true,
 ): Promise<UnreadCounts> {
   const result = await pool.query<UnreadCounts>(
-    `SELECT COUNT(*)::int AS "unreadAcceptedConvos",
-            0::int AS "unreadRequestConvos"
-     FROM (
-       SELECT mine.convo_id
+    `WITH unread AS NOT MATERIALIZED (
+       SELECT mine.convo_id, mine.status
        FROM torah_appview.chat_member AS mine
        CROSS JOIN LATERAL (
          SELECT COUNT(*) AS member_count
@@ -701,8 +719,10 @@ export async function getUnreadCounts(
              )
            )
          )
-       LIMIT 100
-     ) AS unread`,
+     )
+     SELECT
+       (SELECT COUNT(*)::int FROM (SELECT 1 FROM unread WHERE status = 'accepted' LIMIT 100) accepted) AS "unreadAcceptedConvos",
+       (SELECT COUNT(*)::int FROM (SELECT 1 FROM unread WHERE status = 'request' LIMIT 100) requests) AS "unreadRequestConvos"`,
     [callerDid, includeGroupChats],
   )
   return result.rows[0]
@@ -721,6 +741,7 @@ type DirectChatPolicyRow = {
   declaration: unknown
   declarationTakedown: string | null
   convoId: string | null
+  recipientStatus: 'request' | 'accepted' | null
 }
 
 /** Resolve direct-chat permissions without creating a conversation. */
@@ -731,7 +752,14 @@ export async function getDirectChatPolicy(
 ): Promise<DirectChatPolicy> {
   if (callerDid === recipientDid) return { canChat: false }
   const result = await pool.query<DirectChatPolicyRow>(
-    `SELECT
+    `WITH direct AS (
+       SELECT convo.id, other.status AS recipient_status
+       FROM torah_appview.chat_convo convo
+       JOIN torah_appview.chat_member mine ON mine.convo_id = convo.id AND mine.did = $1
+       JOIN torah_appview.chat_member other ON other.convo_id = convo.id AND other.did = $2
+       WHERE (SELECT COUNT(*) FROM torah_appview.chat_member WHERE convo_id = convo.id) = 2
+       ORDER BY convo.created_at, convo.id LIMIT 1
+     ) SELECT
        EXISTS (
          SELECT 1 FROM torah_appview.actor
          WHERE did = $1 AND "takedownRef" IS NULL
@@ -768,20 +796,8 @@ export async function getDirectChatPolicy(
        (
          SELECT "takedownRef" FROM torah_appview.record WHERE uri = $3
        ) AS "declarationTakedown",
-       (
-         SELECT convo.id
-         FROM torah_appview.chat_convo AS convo
-         JOIN torah_appview.chat_member AS mine
-           ON mine.convo_id = convo.id AND mine.did = $1
-         JOIN torah_appview.chat_member AS other
-           ON other.convo_id = convo.id AND other.did = $2
-         WHERE (
-           SELECT COUNT(*) FROM torah_appview.chat_member
-           WHERE convo_id = convo.id
-         ) = 2
-         ORDER BY convo.created_at, convo.id
-         LIMIT 1
-       ) AS "convoId"`,
+       (SELECT id FROM direct) AS "convoId",
+       (SELECT recipient_status FROM direct) AS "recipientStatus"`,
     [
       callerDid,
       recipientDid,
@@ -793,9 +809,11 @@ export async function getDirectChatPolicy(
   if (!row.callerActive || !row.recipientActive || row.blocked) {
     return { canChat: false, convoId }
   }
-  // @NOTE Privacy settings apply to new chats; existing accepted chats continue.
-  if (convoId) return { canChat: true, convoId }
-  if (row.declarationTakedown) return { canChat: false }
+  // @NOTE Opening an empty pair is not the recipient's consent. Only their
+  // accepted membership makes an ongoing chat independent of incoming settings.
+  if (convoId && row.recipientStatus === 'accepted')
+    return { canChat: true, convoId }
+  if (row.declarationTakedown) return { canChat: false, convoId }
 
   let allowIncoming: unknown = 'following'
   if (row.declaration !== null) {
@@ -812,10 +830,11 @@ export async function getDirectChatPolicy(
           ? declaration.allowIncoming
           : undefined
     } catch {
-      return { canChat: false }
+      return { canChat: false, convoId }
     }
   }
   return {
+    convoId,
     canChat:
       allowIncoming === 'all' ||
       (allowIncoming === 'following' && row.recipientFollowsCaller),
@@ -849,8 +868,8 @@ export async function getOrCreateDirectConvo(
        ON CONFLICT (id) DO UPDATE SET rev = EXCLUDED.rev
        RETURNING id
      ), saved_members AS (
-       INSERT INTO torah_appview.chat_member (convo_id, did)
-       SELECT saved_convo.id, member.did
+       INSERT INTO torah_appview.chat_member (convo_id, did, status)
+       SELECT saved_convo.id, member.did, 'request'
        FROM saved_convo
        CROSS JOIN UNNEST($3::text[]) AS member(did)
        ON CONFLICT (convo_id, did) DO NOTHING
@@ -863,18 +882,29 @@ export async function getOrCreateDirectConvo(
   return result.rows[0].id
 }
 
-/** List only the accepted memberships represented by the legacy chat tables. */
+type ConvoStatus = 'accepted' | 'request'
+
+/** Retain the accepted-only helper used by existing callers. */
 export async function getAcceptedConvoIds(
   pool: ChatQuery,
   callerDid: string,
   limit: number,
   kind?: 'direct' | 'group',
 ): Promise<string[]> {
-  const page = await getAcceptedConvoPage(pool, callerDid, limit, kind)
+  const page = await getConvoPage(
+    pool,
+    callerDid,
+    limit,
+    kind,
+    undefined,
+    undefined,
+    undefined,
+    'accepted',
+  )
   return page.ids
 }
 
-async function getAcceptedConvoPage(
+async function getConvoPage(
   pool: ChatQuery,
   callerDid: string,
   limit: number,
@@ -882,15 +912,26 @@ async function getAcceptedConvoPage(
   cursor?: unknown,
   readState?: 'unread',
   lockStatus?: 'unlocked',
+  status?: ConvoStatus,
+  includeEmptyRequests = false,
 ) {
-  const scope = JSON.stringify([
-    'convos',
+  const legacyScope = [
+    includeEmptyRequests ? 'export-convos' : 'convos',
     callerDid,
     kind ?? 'all',
     readState ?? 'all',
     lockStatus ?? 'all',
-  ])
-  const position = decodePageCursor(cursor, scope)
+  ]
+  const scope = JSON.stringify([...legacyScope, status ?? 'all'])
+  let position: PagePosition | null
+  try {
+    position = decodePageCursor(cursor, scope)
+  } catch (error) {
+    // Earlier runtimes only returned accepted memberships. Their cursor can
+    // continue the accepted/all view, but never a new request-only view.
+    if (status === 'request') throw error
+    position = decodePageCursor(cursor, JSON.stringify(legacyScope))
+  }
   if (position?.beforeRev !== undefined)
     throw new ChatInputError('Invalid page cursor')
   const result = await pool.query<{ id: string; cursor_at: string }>(
@@ -901,6 +942,12 @@ async function getAcceptedConvoPage(
        ON last_read.id = m.last_read_message_id AND last_read.convo_id = c.id
      WHERE m.did = $1
        AND NOT EXISTS (SELECT 1 FROM torah_appview.chat_deleted_account WHERE did = $1)
+       AND ($7::text IS NULL OR m.status = $7)
+       AND ($8::boolean OR m.status = 'accepted' OR EXISTS (
+         SELECT 1 FROM torah_appview.chat_message incoming
+         WHERE incoming.convo_id = c.id AND incoming.sender_did <> $1 AND incoming.deleted = FALSE
+           AND NOT EXISTS (SELECT 1 FROM torah_appview.chat_message_hidden hidden WHERE hidden.message_id = incoming.id AND hidden.did = $1)
+       ))
        AND ($4::timestamptz IS NULL OR (c.updated_at, c.id) < ($4::timestamptz, $5::text))
        AND (NOT $6::boolean OR EXISTS (
          SELECT 1 FROM torah_appview.chat_message AS message
@@ -928,6 +975,8 @@ async function getAcceptedConvoPage(
       position?.at ?? null,
       position?.id ?? null,
       readState === 'unread',
+      status ?? null,
+      includeEmptyRequests,
     ],
   )
   const page = result.rows.slice(0, limit)
@@ -1131,6 +1180,7 @@ async function deleteMessageForActor(
 async function updateAllRead(
   transaction: ChatQuery,
   callerDid: string,
+  status?: ConvoStatus,
 ): Promise<number> {
   await assertChatAccountEnabled(transaction, callerDid)
   const unread = await transaction.query<{
@@ -1146,9 +1196,10 @@ async function updateAllRead(
        ORDER BY message.sent_at DESC, message.id DESC LIMIT 1
      ) latest
      LEFT JOIN torah_appview.chat_message previous ON previous.id = mine.last_read_message_id AND previous.convo_id = mine.convo_id
-     WHERE mine.did = $1 AND (previous.id IS NULL OR (previous.sent_at, previous.id) < (latest.sent_at, latest.id))
+     WHERE mine.did = $1 AND ($2::text IS NULL OR mine.status = $2)
+       AND (previous.id IS NULL OR (previous.sent_at, previous.id) < (latest.sent_at, latest.id))
      ORDER BY mine.convo_id COLLATE "C"`,
-    [callerDid],
+    [callerDid, status ?? null],
   )
   for (const row of unread.rows) {
     await transaction.query(
@@ -1167,6 +1218,30 @@ async function updateAllRead(
     )
   }
   return unread.rows.length
+}
+
+async function acceptConvo(
+  transaction: ChatQuery,
+  callerDid: string,
+  convoId: string,
+): Promise<string | undefined> {
+  await assertMembership(transaction, convoId, callerDid)
+  const changed = await transaction.query(
+    "UPDATE torah_appview.chat_member SET status = 'accepted' WHERE convo_id = $1 AND did = $2 AND status = 'request' RETURNING convo_id",
+    [convoId, callerDid],
+  )
+  if (!changed.rows.length) return
+  const rev = await nextChatRevision(transaction)
+  await updateConvoRevision(transaction, convoId, rev)
+  await appendChatEvent(
+    transaction,
+    rev,
+    convoId,
+    'logAcceptConvo',
+    undefined,
+    [callerDid],
+  )
+  return rev
 }
 
 const reactionEmoji = new RegExp('^\\p{RGI_Emoji}$', 'v')
@@ -1500,12 +1575,16 @@ async function exportChatAccount(
     let cursor: string | undefined
     do {
       signal.throwIfAborted()
-      const page = await getAcceptedConvoPage(
+      const page = await getConvoPage(
         transaction,
         did,
         100,
         undefined,
         cursor,
+        undefined,
+        undefined,
+        undefined,
+        true,
       )
       for (const convoId of page.ids) {
         signal.throwIfAborted()
@@ -1612,6 +1691,7 @@ async function saveMessage(
   convoId: string,
   message: ChatMessageInput,
 ) {
+  await acceptConvo(transaction, callerDid, convoId)
   const rev = await nextChatRevision(transaction)
   const id = `m_${rev}`
   const now = new Date()
@@ -1947,15 +2027,11 @@ export function createChatRouter(
       ) {
         throw new ChatInputError('Invalid lockStatus')
       }
-      // @NOTE The legacy tables contain accepted memberships only.
-      if (
-        status === 'request' ||
-        lockStatus === 'locked' ||
-        lockStatus === 'locked-permanently'
-      ) {
+      // @NOTE Group lock states remain outside the supported direct-chat model.
+      if (lockStatus === 'locked' || lockStatus === 'locked-permanently') {
         return res.json({ convos: [] })
       }
-      const page = await getAcceptedConvoPage(
+      const page = await getConvoPage(
         db.pool,
         callerDid,
         limit,
@@ -1963,11 +2039,54 @@ export function createChatRouter(
         req.query.cursor,
         readState,
         lockStatus,
+        status,
       )
       const convos = await Promise.all(
         page.ids.map((id) => buildConvoView(db.pool, id, callerDid)),
       )
       return res.json({ convos: convos.filter(Boolean), cursor: page.cursor })
+    } catch (error) {
+      return chatError(res, error)
+    }
+  })
+
+  router.get('/xrpc/chat.bsky.convo.listConvoRequests', async (req, res) => {
+    try {
+      const did = getCallerDid(res)
+      const page = await getConvoPage(
+        db.pool,
+        did,
+        pageLimit(req.query.limit),
+        'direct',
+        req.query.cursor,
+        undefined,
+        undefined,
+        'request',
+      )
+      const convos = await Promise.all(
+        page.ids.map((id) => buildConvoView(db.pool, id, did)),
+      )
+      return res.json({
+        requests: convos.filter(Boolean).map((convo) => ({
+          ...convo,
+          $type: 'chat.bsky.convo.defs#convoView',
+        })),
+        cursor: page.cursor,
+      })
+    } catch (error) {
+      return chatError(res, error)
+    }
+  })
+
+  router.post('/xrpc/chat.bsky.convo.acceptConvo', async (req, res) => {
+    try {
+      const convoId = req.body?.convoId
+      if (typeof convoId !== 'string' || !convoId)
+        throw new ChatInputError('convoId is required')
+      const rev = await withChatTransaction(db.pool, (transaction) =>
+        acceptConvo(transaction, getCallerDid(res), convoId),
+      )
+      return res.json(rev ? { rev } : {})
     } catch (error) {
       return chatError(res, error)
     }
@@ -2142,13 +2261,9 @@ export function createChatRouter(
       const { status } = req.body || {}
       if (status !== undefined && status !== 'accepted' && status !== 'request')
         throw new ChatInputError('Invalid conversation status')
-      // @NOTE The maintained schema has accepted memberships only.
-      const updatedCount =
-        status === 'request'
-          ? 0
-          : await withChatTransaction(db.pool, (transaction) =>
-              updateAllRead(transaction, getCallerDid(res)),
-            )
+      const updatedCount = await withChatTransaction(db.pool, (transaction) =>
+        updateAllRead(transaction, getCallerDid(res), status),
+      )
       return res.json({ updatedCount })
     } catch (error) {
       return chatError(res, error)

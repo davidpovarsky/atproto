@@ -144,11 +144,23 @@ async function request(
   return { status: response.status, body: await response.json() }
 }
 
-async function createConvo(caller = A, recipient = B): Promise<string> {
+async function createConvo(
+  caller = A,
+  recipient = B,
+  legacyAccepted = true,
+): Promise<string> {
   const result = await request(caller, 'POST', 'getConvoForMembers', {
     members: [recipient],
   })
   expect(result.status).toBe(200)
+  // Existing regression fixtures represent conversations accepted before this
+  // migration. Request lifecycle cases opt out to exercise real new pairs.
+  if (legacyAccepted) {
+    await pool.query(
+      "UPDATE torah_appview.chat_member SET status = 'accepted' WHERE convo_id = $1",
+      [result.body.convo.id],
+    )
+  }
   return result.body.convo.id
 }
 
@@ -1865,4 +1877,567 @@ describe('account deletion, export and notification preferences', () => {
       ).status,
     ).toBe(200)
   }, 10_000)
+})
+
+describe('direct conversation request lifecycle', () => {
+  async function states(convoId: string) {
+    return (
+      await pool.query(
+        'SELECT did, status FROM torah_appview.chat_member WHERE convo_id = $1 ORDER BY did',
+        [convoId],
+      )
+    ).rows
+  }
+  async function incoming(did: string, query: Record<string, string> = {}) {
+    const result = await request(
+      did,
+      'GET',
+      'listConvoRequests',
+      undefined,
+      query,
+    )
+    expect(result.status).toBe(200)
+    lexicons.assertValidXrpcOutput(
+      'chat.bsky.convo.listConvoRequests',
+      result.body,
+    )
+    return result.body
+  }
+  async function counts(did: string) {
+    const result = await request(did, 'GET', 'getUnreadCounts')
+    expect(result.status).toBe(200)
+    return result.body
+  }
+
+  it('creates no phantom request, accepts only the first sender, and privately accepts the recipient without marking messages read', async () => {
+    const convoId = await createConvo(A, B, false)
+    expect(await states(convoId)).toEqual([
+      { did: A, status: 'request' },
+      { did: B, status: 'request' },
+    ])
+    expect((await incoming(A)).requests).toEqual([])
+    expect((await incoming(B)).requests).toEqual([])
+    expect(
+      (await request(A, 'GET', 'listConvos', undefined, { status: 'accepted' }))
+        .body.convos,
+    ).toEqual([])
+    expect(await counts(B)).toEqual({
+      unreadAcceptedConvos: 0,
+      unreadRequestConvos: 0,
+    })
+    const cursor = (await readLog(B)).cursor
+    const message = await send(convoId, 'first request message')
+    expect(await states(convoId)).toEqual([
+      { did: A, status: 'accepted' },
+      { did: B, status: 'request' },
+    ])
+    expect(
+      (await readLog(A, cursor)).logs.map(
+        (event: { $type: string }) => event.$type,
+      ),
+    ).toEqual([
+      'chat.bsky.convo.defs#logAcceptConvo',
+      'chat.bsky.convo.defs#logCreateMessage',
+    ])
+    expect(
+      (await readLog(B, cursor)).logs.map(
+        (event: { $type: string }) => event.$type,
+      ),
+    ).toEqual(['chat.bsky.convo.defs#logCreateMessage'])
+    const pending = await incoming(B)
+    expect(pending.requests).toHaveLength(1)
+    expect(pending.requests[0]).toMatchObject({
+      id: convoId,
+      status: 'request',
+      lastMessage: { id: message.id },
+    })
+    expect(
+      (await request(B, 'GET', 'listConvos', undefined, { status: 'accepted' }))
+        .body.convos,
+    ).toEqual([])
+    expect(
+      (
+        await request(B, 'GET', 'listConvos', undefined, { status: 'request' })
+      ).body.convos.map((convo: { id: string }) => convo.id),
+    ).toEqual([convoId])
+    expect(await counts(B)).toEqual({
+      unreadAcceptedConvos: 0,
+      unreadRequestConvos: 1,
+    })
+    const accepted = await request(B, 'POST', 'acceptConvo', { convoId })
+    expect(accepted.status).toBe(200)
+    expect(isValidTid(accepted.body.rev)).toBe(true)
+    lexicons.assertValidXrpcOutput('chat.bsky.convo.acceptConvo', accepted.body)
+    const after = await readLog(B, message.rev)
+    lexicons.assertValidXrpcOutput('chat.bsky.convo.getLog', after)
+    expect(after.logs).toEqual([
+      {
+        $type: 'chat.bsky.convo.defs#logAcceptConvo',
+        convoId,
+        rev: accepted.body.rev,
+      },
+    ])
+    expect((await readLog(A, message.rev)).logs).toEqual([])
+    expect((await incoming(B)).requests).toEqual([])
+    expect(await counts(B)).toEqual({
+      unreadAcceptedConvos: 1,
+      unreadRequestConvos: 0,
+    })
+    const head = (
+      await pool.query('SELECT rev FROM torah_appview.chat_log_head')
+    ).rows
+    expect(await request(B, 'POST', 'acceptConvo', { convoId })).toEqual({
+      status: 200,
+      body: {},
+    })
+    expect(
+      (await pool.query('SELECT rev FROM torah_appview.chat_log_head')).rows,
+    ).toEqual(head)
+    const history = await request(B, 'GET', 'getMessages', undefined, {
+      convoId,
+      cursor: accepted.body.rev,
+    })
+    expect(history.status).toBe(200)
+    expect(
+      history.body.messages.map((item: { id: string }) => item.id),
+    ).toEqual([message.id])
+    expect(
+      (
+        await request(A, 'GET', 'getMessages', undefined, {
+          convoId,
+          cursor: accepted.body.rev,
+        })
+      ).status,
+    ).toBe(400)
+  })
+
+  it('automatically accepts a pending recipient when they reply, with no public accept event', async () => {
+    const convoId = await createConvo(A, B, false)
+    const first = await send(convoId)
+    const reply = await request(B, 'POST', 'sendMessage', {
+      convoId,
+      message: { text: 'reply accepts my request' },
+    })
+    expect(reply.status).toBe(200)
+    expect(await states(convoId)).toEqual([
+      { did: A, status: 'accepted' },
+      { did: B, status: 'accepted' },
+    ])
+    expect(
+      (await readLog(B, first.rev)).logs.map(
+        (event: { $type: string }) => event.$type,
+      ),
+    ).toEqual([
+      'chat.bsky.convo.defs#logAcceptConvo',
+      'chat.bsky.convo.defs#logCreateMessage',
+    ])
+    expect(
+      (await readLog(A, first.rev)).logs.map(
+        (event: { $type: string }) => event.$type,
+      ),
+    ).toEqual(['chat.bsky.convo.defs#logCreateMessage'])
+    expect((await incoming(B)).requests).toEqual([])
+  })
+
+  it('does not treat an empty pair as recipient consent or bypass changed incoming settings and blocks', async () => {
+    const convoId = await createConvo(A, B, false)
+    await pool.query(
+      'UPDATE torah_appview.record SET json = $1 WHERE uri = $2',
+      [
+        JSON.stringify({ allowIncoming: 'none' }),
+        `at://${B}/chat.bsky.actor.declaration/self`,
+      ],
+    )
+    const availability = await request(
+      A,
+      'GET',
+      'getConvoAvailability',
+      undefined,
+      { members: B },
+    )
+    expect(availability.status).toBe(200)
+    expect(availability.body).toMatchObject({
+      canChat: false,
+      convo: { id: convoId },
+    })
+    expect(
+      (await request(A, 'POST', 'getConvoForMembers', { members: [B] })).status,
+    ).toBe(403)
+    expect(
+      (
+        await request(A, 'POST', 'sendMessage', {
+          convoId,
+          message: { text: 'not consented' },
+        })
+      ).status,
+    ).toBe(403)
+    expect(await states(convoId)).toEqual([
+      { did: A, status: 'request' },
+      { did: B, status: 'request' },
+    ])
+    expect((await request(B, 'POST', 'acceptConvo', { convoId })).status).toBe(
+      200,
+    )
+    expect(
+      (
+        await request(A, 'POST', 'sendMessage', {
+          convoId,
+          message: { text: 'after actual consent' },
+        })
+      ).status,
+    ).toBe(200)
+    await pool.query(
+      'INSERT INTO torah_appview.actor_block (creator, "subjectDid") VALUES ($1, $2)',
+      [B, A],
+    )
+    expect(
+      (
+        await request(A, 'POST', 'sendMessage', {
+          convoId,
+          message: { text: 'block still applies' },
+        })
+      ).status,
+    ).toBe(403)
+  })
+
+  it('marks only the selected request or accepted inbox read without accepting pending requests', async () => {
+    const pending = await createConvo(A, B, false)
+    const accepted = await createConvo(C, B)
+    await send(pending)
+    expect(
+      (
+        await request(C, 'POST', 'sendMessage', {
+          convoId: accepted,
+          message: { text: 'accepted incoming' },
+        })
+      ).status,
+    ).toBe(200)
+    expect(await counts(B)).toEqual({
+      unreadAcceptedConvos: 1,
+      unreadRequestConvos: 1,
+    })
+    const cursor = (await readLog(B)).cursor
+    expect(
+      await request(B, 'POST', 'updateAllRead', { status: 'request' }),
+    ).toEqual({ status: 200, body: { updatedCount: 1 } })
+    expect(await counts(B)).toEqual({
+      unreadAcceptedConvos: 1,
+      unreadRequestConvos: 0,
+    })
+    expect((await states(pending)).find((row) => row.did === B)?.status).toBe(
+      'request',
+    )
+    expect(
+      (await readLog(B, cursor)).logs.map(
+        (event: { $type: string; convoId: string }) => [
+          event.$type,
+          event.convoId,
+        ],
+      ),
+    ).toEqual([['chat.bsky.convo.defs#logReadConvo', pending]])
+    expect((await readLog(A, cursor)).logs).toEqual([])
+    expect(
+      (await request(B, 'POST', 'updateAllRead', { status: 'accepted' })).body,
+    ).toEqual({ updatedCount: 1 })
+    expect(
+      (await request(B, 'POST', 'updateAllRead', { status: 'request' })).body,
+    ).toEqual({ updatedCount: 0 })
+    expect(await counts(B)).toEqual({
+      unreadAcceptedConvos: 0,
+      unreadRequestConvos: 0,
+    })
+    expect((await incoming(B)).requests).toHaveLength(1)
+  })
+
+  async function seedInboxes() {
+    const rev = TID.nextStr()
+    await pool.query(`INSERT INTO torah_appview.actor (did, handle)
+      SELECT 'did:web:request-' || n || '.example.test', 'request-' || n || '.example.test' FROM generate_series(1, 210) n`)
+    await pool.query(
+      `INSERT INTO torah_appview.chat_convo (id, rev, updated_at)
+      SELECT 'inbox-' || lpad(n::text, 3, '0'), $1, TIMESTAMPTZ '2026-12-01T00:00:00Z' + n * INTERVAL '1 microsecond' FROM generate_series(1, 210) n`,
+      [rev],
+    )
+    await pool.query(
+      `INSERT INTO torah_appview.chat_member (convo_id, did, status)
+      SELECT 'inbox-' || lpad(n::text, 3, '0'), $1, CASE WHEN n <= 105 THEN 'request' ELSE 'accepted' END FROM generate_series(1, 210) n
+      UNION ALL SELECT 'inbox-' || lpad(n::text, 3, '0'), 'did:web:request-' || n || '.example.test', 'accepted' FROM generate_series(1, 210) n`,
+      [A],
+    )
+    await pool.query(
+      `INSERT INTO torah_appview.chat_message (id, convo_id, sender_did, rev, text)
+      SELECT 'incoming-' || n, 'inbox-' || lpad(n::text, 3, '0'), 'did:web:request-' || n || '.example.test', $1, 'synthetic request page' FROM generate_series(1, 210) n`,
+      [rev],
+    )
+  }
+
+  it('bounds request pages, preserves ties, scopes cursors and independently caps both actual unread counts', async () => {
+    await seedInboxes()
+    expect(await counts(A)).toEqual({
+      unreadAcceptedConvos: 100,
+      unreadRequestConvos: 100,
+    })
+    const first = await incoming(A, { limit: '100' })
+    const second = await incoming(A, { limit: '100', cursor: first.cursor })
+    expect(first.requests).toHaveLength(100)
+    expect(second.requests).toHaveLength(5)
+    expect(second.cursor).toBeUndefined()
+    const ids = [...first.requests, ...second.requests].map(
+      (convo: { id: string }) => convo.id,
+    )
+    expect(new Set(ids).size).toBe(105)
+    expect(ids).toEqual(
+      Array.from(
+        { length: 105 },
+        (_, i) => `inbox-${String(105 - i).padStart(3, '0')}`,
+      ),
+    )
+    expect(
+      (
+        await request(B, 'GET', 'listConvoRequests', undefined, {
+          cursor: first.cursor,
+        })
+      ).status,
+    ).toBe(400)
+    expect(
+      (
+        await request(A, 'GET', 'listConvos', undefined, {
+          kind: 'direct',
+          status: 'accepted',
+          cursor: first.cursor,
+        })
+      ).status,
+    ).toBe(400)
+    expect(
+      (
+        await request(A, 'GET', 'listConvoRequests', undefined, {
+          limit: '101',
+        })
+      ).status,
+    ).toBe(400)
+  })
+
+  it('continues legacy accepted cursors while isolating new status-scoped cursors', async () => {
+    await seedInboxes()
+    const first = await request(A, 'GET', 'listConvos', undefined, {
+      kind: 'direct',
+      status: 'accepted',
+      limit: '2',
+    })
+    expect(first.status).toBe(200)
+    const position = JSON.parse(
+      Buffer.from(first.body.cursor, 'base64url').toString(),
+    )
+    position.scope = JSON.stringify(JSON.parse(position.scope).slice(0, -1))
+    const legacy = Buffer.from(JSON.stringify(position)).toString('base64url')
+    for (const status of ['accepted', undefined]) {
+      const result = await request(A, 'GET', 'listConvos', undefined, {
+        kind: 'direct',
+        limit: '2',
+        cursor: legacy,
+        ...(status ? { status } : {}),
+      })
+      expect(result.status).toBe(200)
+      expect(
+        result.body.convos.map((convo: { id: string }) => convo.id),
+      ).toEqual(['inbox-208', 'inbox-207'])
+    }
+    expect(
+      (
+        await request(A, 'GET', 'listConvos', undefined, {
+          kind: 'direct',
+          status: 'request',
+          cursor: legacy,
+        })
+      ).status,
+    ).toBe(400)
+    expect(
+      (
+        await request(A, 'GET', 'listConvos', undefined, {
+          kind: 'direct',
+          cursor: first.body.cursor,
+        })
+      ).status,
+    ).toBe(400)
+    expect(
+      (
+        await request(A, 'GET', 'listConvoRequests', undefined, {
+          cursor: legacy,
+        })
+      ).status,
+    ).toBe(400)
+  })
+
+  it('migrates existing memberships as accepted without losing events, and initializes later pairs as pending', async () => {
+    const convoId = await createConvo()
+    const cursor = (await readLog(B)).cursor
+    const message = await send(convoId, 'legacy accepted data')
+    await pool.query(`ALTER TABLE torah_appview.chat_member DROP COLUMN status;
+      ALTER TABLE torah_appview.chat_event DROP CONSTRAINT chat_event_kind_check;
+      ALTER TABLE torah_appview.chat_event ADD CONSTRAINT chat_event_kind_check CHECK (kind IN (
+        'logBeginConvo', 'logCreateMessage', 'logReadConvo', 'logMuteConvo', 'logUnmuteConvo',
+        'logLeaveConvo', 'logDeleteMessage', 'logAddReaction', 'logRemoveReaction'));`)
+    await initChatTables(pool)
+    await initChatTables(pool)
+    expect(await states(convoId)).toEqual([
+      { did: A, status: 'accepted' },
+      { did: B, status: 'accepted' },
+    ])
+    expect((await readLog(B, cursor)).logs[0].message.id).toBe(message.id)
+    const pending = await createConvo(A, C, false)
+    expect(
+      (await states(pending)).every((row) => row.status === 'request'),
+    ).toBe(true)
+    expect(
+      (await request(C, 'POST', 'acceptConvo', { convoId: pending })).status,
+    ).toBe(200)
+  })
+
+  it('rolls back all auto-accepts, messages and revisions when a later batch delivery fails', async () => {
+    const ab = await createConvo(A, B, false)
+    const ac = await createConvo(A, C, false)
+    const head = (
+      await pool.query('SELECT rev FROM torah_appview.chat_log_head')
+    ).rows
+    const cursor = (await readLog(A)).cursor
+    await pool.query(`CREATE FUNCTION torah_appview.reject_request_delivery() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'request fixture delivery failure'; END; $$;
+      CREATE TRIGGER reject_request_delivery BEFORE INSERT ON torah_appview.chat_event_recipient
+      FOR EACH ROW WHEN (NEW.did = '${C}') EXECUTE FUNCTION torah_appview.reject_request_delivery();`)
+    const result = await request(A, 'POST', 'sendMessageBatch', {
+      items: [
+        { convoId: ab, message: { text: 'first pending batch' } },
+        { convoId: ac, message: { text: 'second pending batch' } },
+      ],
+    })
+    expect(result.status).toBe(500)
+    expect((await states(ab)).every((row) => row.status === 'request')).toBe(
+      true,
+    )
+    expect((await states(ac)).every((row) => row.status === 'request')).toBe(
+      true,
+    )
+    expect(
+      (await pool.query('SELECT id FROM torah_appview.chat_message')).rows,
+    ).toEqual([])
+    expect(
+      (await pool.query('SELECT rev FROM torah_appview.chat_log_head')).rows,
+    ).toEqual(head)
+    expect((await readLog(A, cursor)).logs).toEqual([])
+  })
+
+  it('keeps a request pending after failed accept delivery and rejects a nonmember', async () => {
+    const convoId = await createConvo(A, B, false)
+    const message = await send(convoId)
+    const head = (
+      await pool.query('SELECT rev FROM torah_appview.chat_log_head')
+    ).rows
+    expect((await request(C, 'POST', 'acceptConvo', { convoId })).status).toBe(
+      403,
+    )
+    await pool.query(`CREATE FUNCTION torah_appview.reject_accept_delivery() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'accept fixture delivery failure'; END; $$;
+      CREATE TRIGGER reject_accept_delivery BEFORE INSERT ON torah_appview.chat_event_recipient
+      FOR EACH ROW WHEN (NEW.did = '${B}') EXECUTE FUNCTION torah_appview.reject_accept_delivery();`)
+    expect((await request(B, 'POST', 'acceptConvo', { convoId })).status).toBe(
+      500,
+    )
+    expect((await states(convoId)).find((row) => row.did === B)?.status).toBe(
+      'request',
+    )
+    expect(
+      (await pool.query('SELECT rev FROM torah_appview.chat_log_head')).rows,
+    ).toEqual(head)
+    expect((await readLog(B, message.rev)).logs).toEqual([])
+    await pool.query(
+      'DROP TRIGGER reject_accept_delivery ON torah_appview.chat_event_recipient',
+    )
+    expect((await request(B, 'POST', 'acceptConvo', { convoId })).status).toBe(
+      200,
+    )
+  })
+
+  it('removes a rejected request and old deliveries, and applies incoming policy again before reinviting', async () => {
+    const convoId = await createConvo(A, B, false)
+    await send(convoId, 'declined request content')
+    expect((await incoming(B)).requests).toHaveLength(1)
+    const left = await request(B, 'POST', 'leaveConvo', { convoId })
+    expect(left.status).toBe(200)
+    expect((await incoming(B)).requests).toEqual([])
+    expect(await counts(B)).toEqual({
+      unreadAcceptedConvos: 0,
+      unreadRequestConvos: 0,
+    })
+    expect((await readLog(B, '2222222222222')).logs).toEqual([
+      {
+        $type: 'chat.bsky.convo.defs#logLeaveConvo',
+        convoId,
+        rev: left.body.rev,
+      },
+    ])
+    await pool.query(
+      'UPDATE torah_appview.record SET json = $1 WHERE uri = $2',
+      [
+        JSON.stringify({ allowIncoming: 'none' }),
+        `at://${B}/chat.bsky.actor.declaration/self`,
+      ],
+    )
+    expect(
+      (await request(A, 'POST', 'getConvoForMembers', { members: [B] })).status,
+    ).toBe(403)
+  })
+
+  it('exports visible incoming request content with its pending membership', async () => {
+    const convoId = await createConvo(A, B, false)
+    const message = await send(convoId, 'request export fixture')
+    const response = await fetch(
+      new URL('/xrpc/chat.bsky.actor.exportAccountData', baseUrl),
+      { headers: { 'x-fixture-actor': B } },
+    )
+    expect(response.status).toBe(200)
+    const records = (await response.text())
+      .trimEnd()
+      .split('\n')
+      .map((line) => JSON.parse(line))
+    expect(
+      records.find((record) => record.type === 'conversation').convo,
+    ).toMatchObject({ id: convoId, status: 'request' })
+    expect(records.find((record) => record.type === 'message').message.id).toBe(
+      message.id,
+    )
+    expect(records.at(-1).type).toBe('complete')
+  })
+  it('exports an empty pending membership without creating a visible inbox request', async () => {
+    const convoId = await createConvo(A, B, false)
+    expect((await request(B, 'POST', 'muteConvo', { convoId })).status).toBe(
+      200,
+    )
+    expect((await incoming(B)).requests).toEqual([])
+    const response = await fetch(
+      new URL('/xrpc/chat.bsky.actor.exportAccountData', baseUrl),
+      { headers: { 'x-fixture-actor': B } },
+    )
+    expect(response.status).toBe(200)
+    const records = (await response.text())
+      .trimEnd()
+      .split('\n')
+      .map((line) => JSON.parse(line))
+    expect(records.map((record) => record.type)).toEqual([
+      'metadata',
+      'preferences',
+      'conversation',
+      'complete',
+    ])
+    expect(records[2].convo).toMatchObject({
+      id: convoId,
+      status: 'request',
+      muted: true,
+    })
+    expect(records[2].convo.lastMessage).toBeUndefined()
+    expect((await incoming(B)).requests).toEqual([])
+    expect(
+      (await request(B, 'GET', 'listConvos', undefined, { status: 'accepted' }))
+        .body.convos,
+    ).toEqual([])
+  })
 })

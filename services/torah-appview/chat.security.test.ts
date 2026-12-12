@@ -109,6 +109,7 @@ type FixtureOptions = {
     declaration: string | null
     declarationTakedown: string | null
     convoId: string | null
+    recipientStatus: 'request' | 'accepted' | null
   }>
 }
 
@@ -137,6 +138,7 @@ function makePool(options: FixtureOptions = {}) {
             declaration: JSON.stringify({ allowIncoming: 'all' }),
             declarationTakedown: null,
             convoId: CONVO_AB,
+            recipientStatus: 'accepted',
             ...options.policy,
           },
         ]
@@ -155,7 +157,7 @@ function makePool(options: FixtureOptions = {}) {
       } else if (sql.includes('WITH saved_convo AS')) {
         rows = [{ id: params[0] }]
       } else if (sql.includes('FROM torah_appview.chat_convo c')) {
-        rows = [{ id: CONVO_AB }]
+        rows = params[6] === 'request' ? [] : [{ id: CONVO_AB }]
       } else if (sql.includes('SELECT id, rev, created_at')) {
         rows = [
           {
@@ -170,6 +172,7 @@ function makePool(options: FixtureOptions = {}) {
           did,
           last_read_message_id: null,
           muted: false,
+          status: 'accepted',
         }))
       } else if (sql.includes('SELECT did, handle')) {
         rows = [{ did: params[0], handle: 'fixture.test' }]
@@ -252,6 +255,8 @@ const chatRoutes = [
   { method: 'POST', nsid: 'chat.bsky.convo.getConvoForMembers' },
   { method: 'GET', nsid: 'chat.bsky.convo.getConvo' },
   { method: 'GET', nsid: 'chat.bsky.convo.listConvos' },
+  { method: 'GET', nsid: 'chat.bsky.convo.listConvoRequests' },
+  { method: 'POST', nsid: 'chat.bsky.convo.acceptConvo' },
   { method: 'GET', nsid: 'chat.bsky.convo.getMessages' },
   { method: 'POST', nsid: 'chat.bsky.convo.sendMessage' },
   { method: 'POST', nsid: 'chat.bsky.convo.sendMessageBatch' },
@@ -874,7 +879,7 @@ describe('direct chat availability and enforcement', () => {
   })
 })
 
-describe('accepted-only legacy conversation lists', () => {
+describe('legacy accepted conversation lists', () => {
   it('returns an empty request list without duplicating accepted conversations', async () => {
     await using fixture = await startFixture()
     const token = await makeToken(DID_A, 'chat.bsky.convo.listConvos')
@@ -884,7 +889,14 @@ describe('accepted-only legacy conversation lists', () => {
       token,
     )
     expect(response).toEqual({ status: 200, body: { convos: [] } })
-    expectOnlyAccountStatusQuery(fixture.queries)
+    expect(
+      fixture.queries.find(({ sql }) =>
+        sql.includes('FROM torah_appview.chat_convo c'),
+      )?.params[6],
+    ).toBe('request')
+    expect(
+      fixture.queries.some(({ sql }) => /^(INSERT|UPDATE|DELETE)/.test(sql)),
+    ).toBe(false)
   })
 
   test.each(['', '?status=accepted'])(
@@ -939,7 +951,7 @@ describe('accepted-only legacy conversation lists', () => {
         fixture.queries.find(({ sql }) =>
           sql.includes('FROM torah_appview.chat_convo c'),
         )?.params,
-      ).toEqual([DID_A, 11, kind, null, null, false])
+      ).toEqual([DID_A, 11, kind, null, null, false, 'accepted', false])
     },
   )
 })

@@ -63,11 +63,11 @@ No redirect, new blob fetcher, or public-network fallback is added.
 
 ## Unread counts
 
-The existing chat tables represent accepted conversations without request,
-lock, or pending join-request state. Therefore `unreadRequestConvos` is zero.
-Accepted counts use unread incoming messages, exclude muted conversations,
-honor `includeGroupChats`, exclude unavailable or blocked direct peers
-(including bidirectional list blocks), and cap at 100.
+Each membership has its own accepted or request status. Both unread counts use
+visible incoming messages, exclude muted conversations, honor `includeGroupChats`,
+and exclude unavailable or blocked direct peers (including bidirectional list
+blocks). Accepted and request counts are calculated separately and each caps at
+100; they are not message counts or fabricated request placeholders.
 
 Read markers belong to the same conversation and retain their position when
 a read message is deleted. Batch membership is checked before any message
@@ -76,8 +76,8 @@ is written. Every batch commits its messages and event deliveries together.
 `updateAllRead` advances the caller's read markers to each conversation's latest
 visible message, including muted conversations, in one transaction. It returns
 the number of markers actually advanced and emits private read events. Repeating
-the operation without new activity returns zero. Request status returns zero
-under the same accepted-only storage model; it does not implement message requests.
+the operation without new activity returns zero. An optional accepted/request
+status selects only that inbox. Reading a request never accepts it.
 
 ## Event delivery and reconnect
 
@@ -155,7 +155,7 @@ retain these visibility rules or stop chat access while a forward fix is applied
 return a cursor only when another row exists beyond the current page. Cursors
 bind to the actor, conversation or list filter, and preserve PostgreSQL timestamp
 microseconds plus the ID tie-breaker. History is ordered newest first and omits
-deleted messages; list filters retain the accepted-only model. New activity may
+deleted messages; list filters select accepted, request or all statuses. New activity may
 move a conversation ahead of an existing list cursor, and the event stream lets
 clients refresh those changes.
 
@@ -163,7 +163,9 @@ Unread list filtering uses the same incoming-message/read-marker ordering as the
 conversation view and includes muted conversations with unread messages. The
 legacy model contains no locked state, so locked-list filters return an empty
 page; `unlocked` returns the existing memberships. Cursors cannot move between
-different kind, read-state or lock-state filters.
+different kind, read-state, lock-state or membership-status filters. Cursors from
+the older accepted-only runtime can continue accepted/all views, but not the new
+request-only view. New cursors always include their status scope.
 
 Existing clients may receive a log event before their first history request and
 send that event's raw TID as the history cursor. This is accepted only when the
@@ -186,9 +188,10 @@ indexed `chat.bsky.actor.declaration/self`: missing declarations default to
 `following`, requiring the recipient to follow the sender. Invalid or unknown
 settings do not enable messages. Creation and sending enforce the same policy.
 
-Existing accepted direct conversations remain usable after incoming-message
-settings change, while unavailable actors and blocks in either direction still
-prevent sending. The existing service has no group-creation implementation:
+A direct conversation remains usable after incoming-message settings change only
+if the recipient has accepted it. Opening an empty pair does not confer that
+consent; pending recipients still apply their current incoming-message policy.
+Unavailable actors and blocks in either direction always prevent sending. The existing service has no group-creation implementation:
 `getStatus` reports the current schema with `canCreateGroups: false` and
 `groupMemberLimit: 0`, and `getConvoForMembers` only creates direct chats.
 Existing group membership records are preserved.
@@ -196,12 +199,39 @@ Existing group membership records are preserved.
 New direct pairs use a full SHA256 identifier of the sorted, JSON-encoded DIDs;
 legacy conversation IDs are reused. Conversation and membership creation are
 atomic with their begin event inside the chat mutation transaction. The existing
-primary key also prevents duplicate pairs. Identifiers do not grant access: every conversation access
-still requires verified membership. `listConvos(status=request)` returns an empty
-list because the legacy tables contain accepted memberships only; the dedicated
-`listConvoRequests` and acceptance lifecycle remain unimplemented. Direct/group
-list filters use actual membership counts, so direct-only clients do not receive
-groups.
+primary key also prevents duplicate pairs. Identifiers do not grant access: every
+conversation access still requires verified membership. Direct/group list filters
+use actual membership counts, so direct-only clients do not receive groups.
+
+## Direct conversation requests
+
+Startup adds an indexed membership status and preserves all pre-existing
+memberships as accepted. New direct pairs begin with both members in request
+state, matching the client's empty-composer behavior. A pair does not appear in
+the request inbox until there is an incoming message visible to its viewer.
+`listConvoRequests` returns real direct conversation views with the union type
+required by the pinned Lexicon, bounded keyset pages and actor-scoped cursors.
+It does not create group join requests or enable group creation.
+
+Sending the first message accepts only the sender, in the same transaction as
+the message and all deliveries. Replying accepts a pending recipient in the same
+way. `acceptConvo` explicitly accepts only the caller and returns the transition's
+TID; an already accepted membership returns an empty object without another
+revision. Acceptance emits a private `logAcceptConvo`, does not mark messages read,
+and remains compatible with the client's event-before-history cursor. A failed
+message, batch or event delivery rolls back the acceptance as well.
+
+A caller may decline a request through the existing leave operation. It removes
+the caller's membership and old deliveries; a later re-invitation must again
+satisfy the recipient's incoming policy. JSONL export includes owned empty pending
+memberships as well as visible request messages, even though empty pending pairs
+are suppressed in inbox lists. Its internal pagination has a distinct export
+scope and cannot be selected by a public list query.
+
+After request states are written, an older accepted-only runtime is **not a safe
+rollback**: it ignores the recipient's pending state and treats opening a pair as
+permission to continue sending. Rollback must preserve the status/consent guards
+and deletion visibility rules, or stop chat access while a forward fix is applied.
 
 ## Chat account deletion and export
 
@@ -290,6 +320,11 @@ deletion across every chat read path, replay of a reaction after deletion,
 idempotent and bounded per-actor reactions, legacy history cursors, block and
 incoming-message policy, transaction rollback and upgrade of the previous event
 schema. Returned views are checked against the pinned upstream Lexicons.
+
+The request cases check empty-pair privacy, first-send and explicit acceptance,
+private events, independently capped inbox counts, status-specific bulk reads,
+scoped/legacy cursors, migration, decline/re-invitation, export and transaction
+rollback. Existing pre-migration regression fixtures remain accepted explicitly.
 
 The account cases check actor-only erasure, peer preservation, deletion rollback
 and retry, preference merge/privacy and concurrent deletion. Export cases check
