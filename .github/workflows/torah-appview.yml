@@ -41,15 +41,17 @@ jobs:
       NODE_OPTIONS: --max-old-space-size=6144
       PUPPETEER_SKIP_DOWNLOAD: 'true'
       TORAH_CHAT_TEST_DATABASE_URL: postgres://torah_chat_test:torah_chat_test@127.0.0.1:5432/torah_chat_test
+      TORAH_CHAT_EVENTS_TEST_DATABASE_URL: postgres://torah_chat_test:torah_chat_test@127.0.0.1:5432/torah_chat_events_test
+      TORAH_APPVIEW_RUNTIME_TEST_DATABASE_URL: postgres://torah_chat_test:torah_chat_test@127.0.0.1:5432/torah_appview_runtime_test
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1
         with:
-          version: 11.11.0
+          version: 12.16.1
           run_install: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
-          node-version: 24.22.1
+          node-version: 24.22.2
           cache: pnpm
       - name: Install exact workspace dependencies
         run: pnpm install --frozen-lockfile
@@ -60,7 +62,21 @@ jobs:
       - name: Typecheck service and regression tests
         working-directory: services/torah-appview
         run: pnpm run verify:types
-      - name: Verify authentication, membership and real unread-count SQL
+      - name: Create separate synthetic databases for events and runtime
+        working-directory: services/torah-appview
+        run: |
+          node --input-type=module <<'NODE'
+          import pg from 'pg'
+          const client = new pg.Client({ connectionString: process.env.TORAH_CHAT_TEST_DATABASE_URL })
+          await client.connect()
+          try {
+            await client.query('CREATE DATABASE torah_chat_events_test')
+            await client.query('CREATE DATABASE torah_appview_runtime_test')
+          } finally {
+            await client.end()
+          }
+          NODE
+      - name: Verify authentication, pagination, real SQL and service startup
         shell: bash
         run: |
           set -euo pipefail

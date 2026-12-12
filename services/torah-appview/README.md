@@ -1,8 +1,13 @@
 # Torah AppView chat runtime
 
-The chat router uses the same standard service-JWT verifier as the AppView.
-It requires a verified actor issuer, the configured audience, and the exact
-requested lexicon method. Public AppView routes pass through the chat router.
+The chat router uses the AppView's scoped verifier: GET/HEAD use `standardRead`,
+and mutations use `standardWriteService`. It requires an authenticated account,
+the configured audience, and the exact requested lexicon method. Direct PDS
+service JWTs remain supported. The shared adapter also checks the original
+verified service-token issuer, preserving chat's account-only policy when the
+upstream verifier normalizes a labeler/service fragment to a bare DID. Insufficient
+scope returns 403; invalid authentication returns 401. Public AppView routes pass
+through the chat router.
 
 ## Service audience
 
@@ -19,9 +24,29 @@ The AppView's primary signing-key DID remains a valid audience.
 Issuer signing keys are resolved through the AppView dataplane; a static
 PDS public-key environment variable is not an authentication mechanism.
 
-The container starts `node --enable-source-maps index.ts` on Node 24.
-Local imports deliberately use `.ts` so direct execution works.
-The build config rewrites these extensions when producing optional `dist` output.
+The container starts `node --enable-source-maps dist/index.js` on Node 24.22.2,
+matching the integrated upstream image baseline. Corepack uses the repository's
+pinned pnpm 12.16.1, installation is frozen, and required tooling and codegen run
+before the service build. Local imports retain `.ts` extensions for source
+execution; the compiler rewrites them in `dist`.
+
+## Integrated service lifecycle
+
+`startTorahAppView` owns the database, local dataplane, bsync, AppView and their
+subscriptions. Its disposable stack closes acquired resources even when startup
+fails. The executable installs shutdown handlers and disposes the same runtime.
+
+Bsync's new notification fanout is connected to the AppView's real local
+dataplane client before the AppView accepts traffic. The configured empty list
+of external bsync dataplanes does not mean an empty runtime fanout: the local
+client is supplied explicitly, using the same wiring as the upstream service
+constellation. It retains the local HTTP/1.1 transport and required bsync API key;
+no external dataplane or relaxed TLS verification is introduced.
+
+The new notification query bounds use upstream defaults (300 minimum raw items,
+3,000 maximum raw items, three fetches, and ten groups with related views).
+The official-network feed-generator DID set is empty for this independent
+deployment, preserving the maintained local feed path.
 
 ## Avatar thumbnail compatibility
 
@@ -141,6 +166,7 @@ Run from `services/torah-appview` after building workspace dependencies:
 pnpm test:unit
 TORAH_CHAT_TEST_DATABASE_URL=postgresql://user:password@127.0.0.1:15432/chat_test pnpm test tests/chat-unread-counts.test.ts
 TORAH_CHAT_EVENTS_TEST_DATABASE_URL=postgresql://user:password@127.0.0.1:15432/torah_chat_events_test pnpm test tests/chat-events.test.ts
+TORAH_APPVIEW_RUNTIME_TEST_DATABASE_URL=postgresql://user:password@127.0.0.1:15432/torah_appview_runtime_test pnpm test tests/runtime.test.ts
 pnpm run verify:types
 ```
 
@@ -157,6 +183,14 @@ and removes only its own fixture schema. It checks initialization, replay,
 restart persistence, concurrent commit order, page boundaries, membership/private
 state delivery, tombstone hydration and rollback of a failed delivery or batch.
 Run the two database suites separately or give each its own database.
+
+The runtime suite needs a third empty loopback database. It runs the actual
+AppView and bsync migrations, starts the compiled service on ephemeral ports,
+checks health and authenticated chat, and proves notification read-state writes
+reach PostgreSQL through authenticated bsync and the local dataplane. It also
+checks that an invalid internal key cannot write. Its declared repository source
+is an empty local fixture: this suite does not certify firehose content ingestion.
+The dedicated CI workflow creates all three separate databases.
 
 This package is intentionally excluded from the root Vitest unit workspace:
 its complete suite requires PostgreSQL, but no Redis service.

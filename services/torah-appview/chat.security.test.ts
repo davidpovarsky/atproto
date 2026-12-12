@@ -1,3 +1,4 @@
+import { createHmac, randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -6,7 +7,8 @@ import { beforeAll, describe, expect, it, test } from 'vitest'
 import type { Database } from '@atproto/bsky'
 import { type Keypair, P256Keypair, Secp256k1Keypair } from '@atproto/crypto'
 import { AuthRequiredError, createServiceJwt } from '@atproto/xrpc-server'
-import { AuthVerifier } from '../../packages/bsky/dist/auth-verifier.js'
+import { AuthVerifier } from '../../packages/bsky/dist/auth/verifier.js'
+import { createChatAuthenticator } from './chat-auth.ts'
 import { type AuthenticateChatRequest, createChatRouter } from './chat.ts'
 
 const DID_A = 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa'
@@ -15,6 +17,7 @@ const DID_C = 'did:plc:cccccccccccccccccccccccc'
 const CHAT_DID = 'did:web:appview.example.test'
 const CONVO_AB = 'convo-ab'
 const keys = new Map<string, Keypair>()
+const bsgSecret = randomBytes(32)
 let wrongKey: Keypair
 let ownDid: `did:key:${string}`
 
@@ -47,6 +50,7 @@ function makeVerifier(): AuthVerifier {
     alternateAudienceDids: [CHAT_DID],
     modServiceDid: ownDid,
     adminPasses: [],
+    bsgJwtSecret: bsgSecret,
   })
 }
 
@@ -64,6 +68,32 @@ async function makeToken(
     lxm,
     keypair,
   })
+}
+
+function makeBsgToken(
+  lxm: string,
+  scopes: string[],
+  claims: Record<string, unknown> = {},
+): string {
+  const header = Buffer.from(
+    JSON.stringify({ alg: 'HS256', typ: 'bsg+jwt' }),
+  ).toString('base64url')
+  const payload = Buffer.from(
+    JSON.stringify({
+      iss: 'bsg',
+      aud: 'bsky',
+      sub: DID_A,
+      scopes,
+      lxm,
+      exp: Math.floor(Date.now() / 1000) + 60,
+      ...claims,
+    }),
+  ).toString('base64url')
+  const unsigned = `${header}.${payload}`
+  const signature = createHmac('sha256', bsgSecret)
+    .update(unsigned)
+    .digest('base64url')
+  return `${unsigned}.${signature}`
 }
 
 type QueryCall = { sql: string; params: unknown[] }
@@ -170,11 +200,7 @@ async function startFixture(
   app.use(
     createChatRouter(
       { pool },
-      authenticate ??
-        (async (req) => {
-          const { credentials } = await verifier.standard({ req })
-          return credentials.iss
-        }),
+      authenticate ?? createChatAuthenticator(verifier),
     ),
   )
   app.get('/xrpc/app.bsky.actor.getProfile', (_req, res) =>
@@ -348,6 +374,89 @@ describe('chat authentication boundary', () => {
       (await fixture.request('GET', '/xrpc/chat.bsky.convo.getLog', token))
         .status,
     ).toBe(200)
+  })
+
+  test.each([
+    {
+      method: 'GET',
+      nsid: 'chat.bsky.convo.getLog',
+      scopes: ['read'],
+      expected: 200,
+    },
+    {
+      method: 'GET',
+      nsid: 'chat.bsky.convo.getLog',
+      scopes: ['write:service'],
+      expected: 403,
+    },
+    {
+      method: 'POST',
+      nsid: 'chat.bsky.convo.muteConvo',
+      scopes: ['read'],
+      expected: 403,
+    },
+    {
+      method: 'POST',
+      nsid: 'chat.bsky.convo.muteConvo',
+      scopes: ['write:service'],
+      expected: 200,
+    },
+  ])(
+    '$method $nsid checks the corresponding BSG scope $scopes',
+    async ({ method, nsid, scopes, expected }) => {
+      await using fixture = await startFixture()
+      const token = makeBsgToken(nsid, scopes)
+      const response = await fixture.request(
+        method,
+        `/xrpc/${nsid}`,
+        token,
+        method === 'POST' ? { convoId: CONVO_AB } : undefined,
+      )
+      expect(response.status).toBe(expected)
+      if (expected !== 200) expect(fixture.queries).toHaveLength(0)
+    },
+  )
+
+  test.each([
+    { note: 'anonymous gateway token', claims: { sub: undefined } },
+    {
+      note: 'wrong gateway method',
+      claims: { lxm: 'chat.bsky.convo.sendMessage' },
+    },
+  ])('$note cannot access account chat', async ({ claims }) => {
+    await using fixture = await startFixture()
+    const token = makeBsgToken('chat.bsky.convo.getLog', ['read'], claims)
+    expect(
+      (await fixture.request('GET', '/xrpc/chat.bsky.convo.getLog', token))
+        .status,
+    ).toBe(401)
+    expect(fixture.queries).toHaveLength(0)
+  })
+
+  it('keeps the account-only issuer boundary for method-bound labeler tokens', async () => {
+    await using fixture = await startFixture()
+    const token = await makeToken(
+      `${DID_A}#atproto_labeler`,
+      'chat.bsky.convo.getLog',
+    )
+    expect(
+      (await fixture.request('GET', '/xrpc/chat.bsky.convo.getLog', token))
+        .status,
+    ).toBe(401)
+    expect(fixture.queries).toHaveLength(0)
+  })
+
+  it('rejects a gateway wrapper whose preserved service token names another account', async () => {
+    await using fixture = await startFixture()
+    const serviceToken = await makeToken(DID_B, 'chat.bsky.convo.getLog')
+    const token = makeBsgToken('chat.bsky.convo.getLog', ['read'], {
+      service_auth: serviceToken,
+    })
+    expect(
+      (await fixture.request('GET', '/xrpc/chat.bsky.convo.getLog', token))
+        .status,
+    ).toBe(401)
+    expect(fixture.queries).toHaveLength(0)
   })
 
   it('rejects a labeler service issuer even when standard auth accepts its legacy method-less token', async () => {

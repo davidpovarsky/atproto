@@ -3,7 +3,7 @@ import express, { type Request, type Response, Router } from 'express'
 import type { Database } from '@atproto/bsky'
 import { TID } from '@atproto/common'
 import { isValidDid, isValidTid } from '@atproto/syntax'
-import { AuthRequiredError } from '@atproto/xrpc-server'
+import { AuthRequiredError, ForbiddenError } from '@atproto/xrpc-server'
 
 type ChatQuery = Pick<Database['pool'], 'query'>
 const EMPTY_CHAT_CURSOR = '2222222222222'
@@ -970,6 +970,11 @@ export function createChatRouter(
         res.status(401).json({
           error: 'AuthRequired',
           message: 'Valid service authentication is required',
+        })
+      } else if (err instanceof ForbiddenError) {
+        res.status(403).json({
+          error: 'Forbidden',
+          message: 'This credential does not permit the chat operation',
         })
       } else {
         res.status(503).json({
