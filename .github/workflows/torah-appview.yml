@@ -10,6 +10,8 @@ on:
       - codex/torah-social-runtime-repair
     paths:
       - services/torah-appview/**
+      - packages/bsky/src/data-plane/server/routes/search.ts
+      - packages/bsky/tests/local-actor-search.test.ts
       - pnpm-lock.yaml
       - .github/workflows/torah-appview.yml
   workflow_dispatch:
@@ -84,6 +86,16 @@ jobs:
           set -euo pipefail
           mkdir -p artifacts
           pnpm --dir services/torah-appview exec vitest run --reporter=default --reporter=junit --outputFile.junit=../../artifacts/chat-junit.xml 2>&1 | tee artifacts/torah-chat-tests.log
+      - name: Verify local actor search with an isolated SQL fixture
+        shell: bash
+        env:
+          DEV_INFRA: 'off'
+          DB_POSTGRES_URL: postgres://torah_chat_test:torah_chat_test@127.0.0.1:5432/postgres
+          DEV_INFRA_DB_PREFIX: torah_actor_search
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          pnpm --dir packages/bsky exec vitest run --project=integration tests/local-actor-search.test.ts --maxWorkers=1 --reporter=default --reporter=junit --outputFile.junit=../../artifacts/actor-search-junit.xml 2>&1 | tee artifacts/torah-actor-search-tests.log
       - name: Upload actual chat test evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

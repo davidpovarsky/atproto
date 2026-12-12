@@ -15,10 +15,28 @@ export default (db: Database): Partial<ServiceImpl<typeof Service>> => {
     cursor?: string
   }) => {
     const { term, limit, cursor } = req
+    const pattern = `%${cleanQuery(term)}%`
     const { ref } = db.db.dynamic
     let builder = db.db
       .selectFrom('actor')
-      .where('actor.handle', 'like', `%${cleanQuery(term)}%`)
+      .where((eb) =>
+        eb.or([
+          eb('actor.handle', 'ilike', pattern),
+          // @NOTE EXISTS preserves one actor per keyset entry. Match only the
+          // current, available indexed record rather than a stale profile name.
+          eb.exists(
+            eb
+              .selectFrom('profile')
+              .innerJoin('record', 'record.uri', 'profile.uri')
+              .select('profile.uri')
+              .whereRef('profile.creator', '=', 'actor.did')
+              .whereRef('record.did', '=', 'profile.creator')
+              .whereRef('record.cid', '=', 'profile.cid')
+              .where('record.takedownRef', 'is', null)
+              .where('profile.displayName', 'ilike', pattern),
+          ),
+        ]),
+      )
       .selectAll()
 
     const keyset = new IndexedAtDidKeyset(
