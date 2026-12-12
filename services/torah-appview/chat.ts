@@ -2,10 +2,14 @@ import { createHash } from 'node:crypto'
 import express, { type Request, type Response, Router } from 'express'
 import type { Database } from '@atproto/bsky'
 import { TID } from '@atproto/common'
-import { isValidDid } from '@atproto/syntax'
+import { isValidDid, isValidTid } from '@atproto/syntax'
 import { AuthRequiredError } from '@atproto/xrpc-server'
 
-export async function initChatTables(pool: Database['pool']): Promise<void> {
+type ChatQuery = Pick<Database['pool'], 'query'>
+const EMPTY_CHAT_CURSOR = '2222222222222'
+const LOG_PAGE_SIZE = 100
+
+export async function initChatTables(pool: ChatQuery): Promise<void> {
   await pool.query(`
     CREATE TABLE IF NOT EXISTS torah_appview.chat_convo (
       id TEXT PRIMARY KEY,
@@ -36,7 +40,281 @@ export async function initChatTables(pool: Database['pool']): Promise<void> {
 
     CREATE INDEX IF NOT EXISTS idx_chat_message_convo ON torah_appview.chat_message(convo_id, sent_at DESC);
     CREATE INDEX IF NOT EXISTS idx_chat_member_did ON torah_appview.chat_member(did);
+
+    CREATE TABLE IF NOT EXISTS torah_appview.chat_log_head (
+      singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),
+      rev TEXT COLLATE "C" NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS torah_appview.chat_event (
+      rev TEXT COLLATE "C" PRIMARY KEY,
+      convo_id TEXT NOT NULL REFERENCES torah_appview.chat_convo(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL CHECK (kind IN (
+        'logBeginConvo', 'logCreateMessage', 'logReadConvo',
+        'logMuteConvo', 'logUnmuteConvo', 'logLeaveConvo'
+      )),
+      message_id TEXT REFERENCES torah_appview.chat_message(id),
+      CHECK ((kind IN ('logCreateMessage', 'logReadConvo')) = (message_id IS NOT NULL))
+    );
+
+    CREATE TABLE IF NOT EXISTS torah_appview.chat_event_recipient (
+      did TEXT NOT NULL,
+      rev TEXT COLLATE "C" NOT NULL REFERENCES torah_appview.chat_event(rev) ON DELETE CASCADE,
+      PRIMARY KEY (did, rev)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_chat_event_convo ON torah_appview.chat_event(convo_id);
+    CREATE INDEX IF NOT EXISTS idx_chat_message_page ON torah_appview.chat_message(convo_id, sent_at DESC, id DESC) WHERE deleted = FALSE;
+    CREATE INDEX IF NOT EXISTS idx_chat_convo_page ON torah_appview.chat_convo(updated_at DESC, id DESC);
   `)
+  // @NOTE Legacy conversation revisions share the client's sortable TID namespace.
+  await pool.query(
+    `INSERT INTO torah_appview.chat_log_head AS head (singleton, rev)
+     SELECT TRUE, GREATEST($1::text COLLATE "C", COALESCE(MAX(rev COLLATE "C"), $1))
+     FROM (
+       SELECT rev FROM torah_appview.chat_convo
+       UNION ALL SELECT rev FROM torah_appview.chat_message
+     ) AS legacy
+     WHERE rev ~ '^[234567abcdefghij][234567abcdefghijklmnopqrstuvwxyz]{12}$'
+     ON CONFLICT (singleton) DO UPDATE SET rev = GREATEST(head.rev, EXCLUDED.rev)`,
+    [TID.nextStr()],
+  )
+}
+
+/** Commit chat state and its deliveries together, in revision order. */
+export async function withChatTransaction<T>(
+  pool: Database['pool'],
+  operation: (transaction: ChatQuery) => Promise<T>,
+): Promise<T> {
+  const transaction = await pool.connect()
+  try {
+    await transaction.query('BEGIN')
+    // @NOTE Hold the head lock through COMMIT: allocating a sequence alone can
+    // expose a later commit before an earlier event and permanently skip it.
+    const head = await transaction.query(
+      'SELECT rev FROM torah_appview.chat_log_head WHERE singleton = TRUE FOR UPDATE',
+    )
+    if (!isValidTid(head.rows[0]?.rev)) {
+      throw new Error('Chat event storage is not initialized')
+    }
+    const result = await operation(transaction)
+    await transaction.query('COMMIT')
+    return result
+  } catch (error) {
+    await transaction.query('ROLLBACK')
+    throw error
+  } finally {
+    transaction.release()
+  }
+}
+
+async function nextChatRevision(transaction: ChatQuery): Promise<string> {
+  for (;;) {
+    const head = await transaction.query<{ rev: string }>(
+      'SELECT rev FROM torah_appview.chat_log_head WHERE singleton = TRUE FOR UPDATE',
+    )
+    const previous = head.rows[0]?.rev
+    if (!isValidTid(previous)) throw new Error('Invalid chat event head')
+    const rev = TID.nextStr(previous)
+    // @NOTE The comparison also orders asynchronous operations sharing one
+    // transaction, whose row lock does not serialize their JavaScript continuations.
+    const saved = await transaction.query<{ rev: string }>(
+      'UPDATE torah_appview.chat_log_head SET rev = $1 WHERE singleton = TRUE AND rev = $2 RETURNING rev',
+      [rev, previous],
+    )
+    if (saved.rows.length > 0) return rev
+  }
+}
+
+type ChatEventKind =
+  | 'logBeginConvo'
+  | 'logCreateMessage'
+  | 'logReadConvo'
+  | 'logMuteConvo'
+  | 'logUnmuteConvo'
+  | 'logLeaveConvo'
+
+async function appendChatEvent(
+  transaction: ChatQuery,
+  rev: string,
+  convoId: string,
+  kind: ChatEventKind,
+  messageId?: string,
+  recipients?: string[],
+): Promise<void> {
+  await transaction.query(
+    'INSERT INTO torah_appview.chat_event (rev, convo_id, kind, message_id) VALUES ($1, $2, $3, $4)',
+    [rev, convoId, kind, messageId ?? null],
+  )
+  await transaction.query(
+    `INSERT INTO torah_appview.chat_event_recipient (did, rev)
+     SELECT did, $1 FROM (
+       SELECT did FROM torah_appview.chat_member
+       WHERE convo_id = $2 AND $3::text[] IS NULL
+       UNION SELECT UNNEST($3::text[])
+     ) AS recipients`,
+    [rev, convoId, recipients ?? null],
+  )
+}
+
+async function updateConvoRevision(
+  transaction: ChatQuery,
+  convoId: string,
+  rev: string,
+  updatedAt?: Date,
+): Promise<void> {
+  await transaction.query(
+    'UPDATE torah_appview.chat_convo SET rev = $1, updated_at = COALESCE($2::timestamptz, updated_at) WHERE id = $3',
+    [rev, updatedAt ?? null, convoId],
+  )
+}
+
+type ChatMessageRow = {
+  id: string
+  rev: string
+  sender_did: string
+  text: string
+  facets: unknown
+  embed: unknown
+  sent_at: Date
+  deleted?: boolean
+}
+
+function messageView(message: ChatMessageRow) {
+  const common = {
+    id: message.id,
+    rev: message.rev,
+    sender: { did: message.sender_did },
+    sentAt: message.sent_at.toISOString(),
+  }
+  return message.deleted
+    ? { $type: 'chat.bsky.convo.defs#deletedMessageView', ...common }
+    : {
+        $type: 'chat.bsky.convo.defs#messageView',
+        ...common,
+        text: message.text,
+        facets: message.facets || undefined,
+        embed: message.embed || undefined,
+      }
+}
+
+/** Read only the verified actor's committed delivery stream. */
+export async function getChatLog(
+  pool: ChatQuery,
+  callerDid: string,
+  cursor?: string,
+) {
+  if (cursor === undefined) {
+    const latest = await pool.query<{ rev: string }>(
+      'SELECT rev FROM torah_appview.chat_event_recipient WHERE did = $1 ORDER BY rev DESC LIMIT 1',
+      [callerDid],
+    )
+    return { cursor: latest.rows[0]?.rev ?? EMPTY_CHAT_CURSOR, logs: [] }
+  }
+  if (!isValidTid(cursor)) throw new ChatInputError('Invalid log cursor')
+  const result = await pool.query<
+    ChatMessageRow & { log_rev: string; convo_id: string; kind: ChatEventKind }
+  >(
+    `SELECT event.rev AS log_rev, event.convo_id, event.kind,
+            message.id, message.rev, message.sender_did, message.text,
+            message.facets, message.embed, message.sent_at, message.deleted
+     FROM torah_appview.chat_event_recipient AS recipient
+     JOIN torah_appview.chat_event AS event ON event.rev = recipient.rev
+     LEFT JOIN torah_appview.chat_message AS message ON message.id = event.message_id
+     WHERE recipient.did = $1 AND recipient.rev > $2::text COLLATE "C"
+       AND (event.kind = 'logLeaveConvo' OR EXISTS (
+         SELECT 1 FROM torah_appview.chat_member AS member
+         WHERE member.convo_id = event.convo_id AND member.did = $1
+       ))
+     ORDER BY recipient.rev ASC LIMIT $3`,
+    [callerDid, cursor, LOG_PAGE_SIZE],
+  )
+  const logs = result.rows.map((row) => ({
+    $type: `chat.bsky.convo.defs#${row.kind}`,
+    rev: row.log_rev,
+    convoId: row.convo_id,
+    ...(row.id ? { message: messageView(row) } : {}),
+  }))
+  return { cursor: logs.at(-1)?.rev ?? cursor, logs }
+}
+
+class ChatInputError extends Error {
+  name = 'ChatInputError'
+}
+
+function pageLimit(value: unknown): number {
+  if (value === undefined) return 50
+  if (typeof value !== 'string' || !/^\d+$/.test(value)) {
+    throw new ChatInputError('limit must be an integer between 1 and 100')
+  }
+  const limit = Number(value)
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+    throw new ChatInputError('limit must be an integer between 1 and 100')
+  }
+  return limit
+}
+
+type PagePosition = { at: string; id: string; beforeRev?: string }
+
+function encodePageCursor(scope: string, position: PagePosition): string {
+  return Buffer.from(JSON.stringify({ v: 1, scope, ...position })).toString(
+    'base64url',
+  )
+}
+
+function decodePageCursor(value: unknown, scope: string): PagePosition | null {
+  if (value === undefined) return null
+  if (
+    typeof value !== 'string' ||
+    value.length > 4096 ||
+    !/^[A-Za-z0-9_-]+$/.test(value)
+  ) {
+    throw new ChatInputError('Invalid page cursor')
+  }
+  try {
+    const buffer = Buffer.from(value, 'base64url')
+    if (buffer.toString('base64url') !== value) throw new Error()
+    const position: unknown = JSON.parse(buffer.toString('utf8'))
+    if (
+      !position ||
+      typeof position !== 'object' ||
+      !('v' in position) ||
+      position.v !== 1 ||
+      !('scope' in position) ||
+      position.scope !== scope ||
+      !('at' in position) ||
+      typeof position.at !== 'string' ||
+      !/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}(?::?\d{2})?)$/.test(
+        position.at,
+      ) ||
+      !Number.isFinite(Date.parse(position.at)) ||
+      !('id' in position) ||
+      typeof position.id !== 'string' ||
+      !position.id ||
+      position.id.length > 1024
+    )
+      throw new Error()
+    const beforeRev = 'beforeRev' in position ? position.beforeRev : undefined
+    if (beforeRev !== undefined && !isValidTid(beforeRev)) throw new Error()
+    return { at: position.at, id: position.id, beforeRev }
+  } catch {
+    throw new ChatInputError('Invalid page cursor')
+  }
+}
+
+function chatError(res: Response, error: unknown) {
+  if (error instanceof ChatInputError) {
+    return res
+      .status(400)
+      .json({ error: 'InvalidRequest', message: error.message })
+  }
+  if (error instanceof ChatForbiddenError) {
+    return res.status(403).json({ error: 'Forbidden', message: error.message })
+  }
+  return res.status(500).json({
+    error: 'InternalServerError',
+    message: 'Unable to process chat request',
+  })
 }
 
 class ChatAuthError extends Error {
@@ -130,6 +408,7 @@ async function buildConvoView(pool: any, convoId: string, callerDid: string) {
     [convoId],
   )
   const callerMember = membersRes.rows.find((m: any) => m.did === callerDid)
+  if (!callerMember) return null
 
   const memberProfiles = await Promise.all(
     membersRes.rows.map((m: any) => getMemberProfile(pool, m.did)),
@@ -145,7 +424,7 @@ async function buildConvoView(pool: any, convoId: string, callerDid: string) {
   if (callerMember) {
     if (callerMember.last_read_message_id) {
       const readMsgRes = await pool.query(
-        'SELECT id, sent_at FROM torah_appview.chat_message WHERE id = $1 AND convo_id = $2',
+        'SELECT id, sent_at::text AS sent_at FROM torah_appview.chat_message WHERE id = $1 AND convo_id = $2',
         [callerMember.last_read_message_id, convoId],
       )
       const readAt = readMsgRes.rows[0]?.sent_at
@@ -208,7 +487,7 @@ export type UnreadCounts = {
 
 /** Count unread conversations using the accepted-only legacy chat model. */
 export async function getUnreadCounts(
-  pool: Database['pool'],
+  pool: ChatQuery,
   callerDid: string,
   includeGroupChats = true,
 ): Promise<UnreadCounts> {
@@ -295,7 +574,7 @@ type DirectChatPolicyRow = {
 
 /** Resolve direct-chat permissions without creating a conversation. */
 export async function getDirectChatPolicy(
-  pool: Database['pool'],
+  pool: ChatQuery,
   callerDid: string,
   recipientDid: string,
 ): Promise<DirectChatPolicy> {
@@ -390,9 +669,9 @@ export async function getDirectChatPolicy(
   }
 }
 
-/** Reuse legacy direct IDs and atomically create a single new pair conversation. */
+/** Reuse legacy direct IDs or create a pair inside the caller's chat transaction. */
 export async function getOrCreateDirectConvo(
-  pool: Database['pool'],
+  pool: ChatQuery,
   callerDid: string,
   recipientDid: string,
 ): Promise<string> {
@@ -407,13 +686,14 @@ export async function getOrCreateDirectConvo(
     .update(JSON.stringify(members))
     .digest('hex')
   const id = `c_${pairHash}`
+  const rev = await nextChatRevision(pool)
   // @NOTE One statement keeps both membership inserts atomic. The existing
   // convo primary key serializes callers that observed the same absent pair.
   const result = await pool.query<{ id: string }>(
     `WITH saved_convo AS (
        INSERT INTO torah_appview.chat_convo (id, rev)
        VALUES ($1, $2)
-       ON CONFLICT (id) DO UPDATE SET id = EXCLUDED.id
+       ON CONFLICT (id) DO UPDATE SET rev = EXCLUDED.rev
        RETURNING id
      ), saved_members AS (
        INSERT INTO torah_appview.chat_member (convo_id, did)
@@ -424,22 +704,56 @@ export async function getOrCreateDirectConvo(
        RETURNING convo_id
      )
      SELECT id FROM saved_convo`,
-    [id, TID.nextStr(), members],
+    [id, rev, members],
   )
+  await appendChatEvent(pool, rev, id, 'logBeginConvo')
   return result.rows[0].id
 }
 
 /** List only the accepted memberships represented by the legacy chat tables. */
 export async function getAcceptedConvoIds(
-  pool: Database['pool'],
+  pool: ChatQuery,
   callerDid: string,
   limit: number,
   kind?: 'direct' | 'group',
 ): Promise<string[]> {
-  const result = await pool.query<{ id: string }>(
-    `SELECT c.id FROM torah_appview.chat_convo c
+  const page = await getAcceptedConvoPage(pool, callerDid, limit, kind)
+  return page.ids
+}
+
+async function getAcceptedConvoPage(
+  pool: ChatQuery,
+  callerDid: string,
+  limit: number,
+  kind?: 'direct' | 'group',
+  cursor?: unknown,
+  readState?: 'unread',
+  lockStatus?: 'unlocked',
+) {
+  const scope = JSON.stringify([
+    'convos',
+    callerDid,
+    kind ?? 'all',
+    readState ?? 'all',
+    lockStatus ?? 'all',
+  ])
+  const position = decodePageCursor(cursor, scope)
+  if (position?.beforeRev !== undefined)
+    throw new ChatInputError('Invalid page cursor')
+  const result = await pool.query<{ id: string; cursor_at: string }>(
+    `SELECT c.id, to_char(c.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_at
+     FROM torah_appview.chat_convo c
      JOIN torah_appview.chat_member m ON m.convo_id = c.id
+     LEFT JOIN torah_appview.chat_message AS last_read
+       ON last_read.id = m.last_read_message_id AND last_read.convo_id = c.id
      WHERE m.did = $1
+       AND ($4::timestamptz IS NULL OR (c.updated_at, c.id) < ($4::timestamptz, $5::text))
+       AND (NOT $6::boolean OR EXISTS (
+         SELECT 1 FROM torah_appview.chat_message AS message
+         WHERE message.convo_id = c.id AND message.sender_did <> $1
+           AND message.deleted = FALSE
+           AND (last_read.id IS NULL OR (message.sent_at, message.id) > (last_read.sent_at, last_read.id))
+       ))
        AND (
          $3::text IS NULL
          OR ($3 = 'direct' AND (
@@ -452,9 +766,83 @@ export async function getAcceptedConvoIds(
          ) > 2)
        )
      ORDER BY c.updated_at DESC, c.id DESC LIMIT $2`,
-    [callerDid, limit, kind ?? null],
+    [
+      callerDid,
+      limit + 1,
+      kind ?? null,
+      position?.at ?? null,
+      position?.id ?? null,
+      readState === 'unread',
+    ],
   )
-  return result.rows.map((row) => row.id)
+  const page = result.rows.slice(0, limit)
+  const last = page.at(-1)
+  return {
+    ids: page.map((row) => row.id),
+    cursor:
+      result.rows.length > limit && last
+        ? encodePageCursor(scope, { at: last.cursor_at, id: last.id })
+        : undefined,
+  }
+}
+
+async function getMessagePage(
+  pool: ChatQuery,
+  callerDid: string,
+  convoId: string,
+  limit: number,
+  cursor?: unknown,
+) {
+  await assertMembership(pool, convoId, callerDid)
+  const scope = JSON.stringify(['messages', callerDid, convoId])
+  // @NOTE Existing clients can receive a log event before their first history
+  // fetch and use that event's revision as the initial history cursor.
+  const eventCursor = isValidTid(cursor) ? cursor : undefined
+  const position = eventCursor ? null : decodePageCursor(cursor, scope)
+  const beforeRev = eventCursor ?? position?.beforeRev
+  if (beforeRev) {
+    const boundary = await pool.query(
+      `SELECT 1 FROM torah_appview.chat_event AS event
+       JOIN torah_appview.chat_event_recipient AS recipient ON recipient.rev = event.rev
+       WHERE event.rev = $1 AND event.convo_id = $2 AND recipient.did = $3`,
+      [beforeRev, convoId, callerDid],
+    )
+    if (boundary.rows.length === 0)
+      throw new ChatInputError('Invalid page cursor')
+  }
+  const result = await pool.query<ChatMessageRow & { cursor_at: string }>(
+    `SELECT id, rev, sender_did, text, facets, embed, sent_at,
+            to_char(sent_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_at
+     FROM torah_appview.chat_message
+     WHERE convo_id = $1 AND deleted = FALSE
+       AND ($3::timestamptz IS NULL OR (sent_at, id) < ($3::timestamptz, $4::text))
+       AND ($6::text IS NULL OR rev COLLATE "C" < $6::text COLLATE "C")
+       AND EXISTS (
+         SELECT 1 FROM torah_appview.chat_member WHERE convo_id = $1 AND did = $5
+       )
+     ORDER BY sent_at DESC, id DESC LIMIT $2`,
+    [
+      convoId,
+      limit + 1,
+      position?.at ?? null,
+      position?.id ?? null,
+      callerDid,
+      beforeRev ?? null,
+    ],
+  )
+  const page = result.rows.slice(0, limit)
+  const last = page.at(-1)
+  return {
+    messages: page.map(messageView),
+    cursor:
+      result.rows.length > limit && last
+        ? encodePageCursor(scope, {
+            at: last.cursor_at,
+            id: last.id,
+            beforeRev,
+          })
+        : undefined,
+  }
 }
 
 function directMembers(
@@ -476,7 +864,7 @@ function directMembers(
 }
 
 async function isChatActorActive(
-  pool: Database['pool'],
+  pool: ChatQuery,
   did: string,
 ): Promise<boolean> {
   const result = await pool.query(
@@ -489,7 +877,7 @@ async function isChatActorActive(
 }
 
 async function assertCanSend(
-  pool: Database['pool'],
+  pool: ChatQuery,
   convoId: string,
   callerDid: string,
 ): Promise<void> {
@@ -511,6 +899,44 @@ async function assertCanSend(
   ) {
     throw new ChatForbiddenError('This conversation is unavailable')
   }
+}
+
+type ChatMessageInput = { text: string; facets?: unknown; embed?: unknown }
+
+async function saveMessage(
+  transaction: ChatQuery,
+  callerDid: string,
+  convoId: string,
+  message: ChatMessageInput,
+) {
+  const rev = await nextChatRevision(transaction)
+  const id = `m_${rev}`
+  const now = new Date()
+  await transaction.query(
+    `INSERT INTO torah_appview.chat_message (id, convo_id, sender_did, rev, text, facets, embed, sent_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+    [
+      id,
+      convoId,
+      callerDid,
+      rev,
+      message.text,
+      message.facets ? JSON.stringify(message.facets) : null,
+      message.embed ? JSON.stringify(message.embed) : null,
+      now,
+    ],
+  )
+  await updateConvoRevision(transaction, convoId, rev, now)
+  await appendChatEvent(transaction, rev, convoId, 'logCreateMessage', id)
+  return messageView({
+    id,
+    rev,
+    sender_did: callerDid,
+    text: message.text,
+    facets: message.facets,
+    embed: message.embed,
+    sent_at: now,
+  })
 }
 
 /** Create the chat router with mandatory verified service authentication. */
@@ -657,12 +1083,14 @@ export function createChatRouter(
         })
       }
       const recipient = members.find((did) => did !== callerDid)!
-      const convoId = await getOrCreateDirectConvo(
-        db.pool,
-        callerDid,
-        recipient,
-      )
-      const convo = await buildConvoView(db.pool, convoId, callerDid)
+      const convo = await withChatTransaction(db.pool, async (transaction) => {
+        const convoId = await getOrCreateDirectConvo(
+          transaction,
+          callerDid,
+          recipient,
+        )
+        return buildConvoView(transaction, convoId, callerDid)
+      })
       return res.json({ convo })
     } catch (err: any) {
       if (err instanceof ChatForbiddenError) {
@@ -723,443 +1151,292 @@ export function createChatRouter(
     },
   )
 
-  router.get(
-    '/xrpc/chat.bsky.convo.listConvos',
-    async (req: Request, res: Response) => {
-      try {
-        const callerDid = getCallerDid(res)
-        const status = req.query.status
-        if (
-          status !== undefined &&
-          status !== 'accepted' &&
-          status !== 'request'
-        ) {
-          return res.status(400).json({
-            error: 'InvalidRequest',
-            message: 'status must be accepted or request',
-          })
-        }
-        const limit =
-          req.query.limit === undefined ? 50 : Number(req.query.limit)
-        if (
-          (req.query.limit !== undefined &&
-            typeof req.query.limit !== 'string') ||
-          !Number.isInteger(limit) ||
-          limit < 1 ||
-          limit > 100
-        ) {
-          return res.status(400).json({
-            error: 'InvalidRequest',
-            message: 'limit must be an integer between 1 and 100',
-          })
-        }
-        const kind = req.query.kind
-        if (kind !== undefined && kind !== 'direct' && kind !== 'group') {
-          return res.status(400).json({
-            error: 'InvalidRequest',
-            message: 'kind must be direct or group',
-          })
-        }
-        // @NOTE The legacy tables contain accepted memberships only.
-        if (status === 'request') return res.json({ convos: [] })
-        const convoIds = await getAcceptedConvoIds(
+  router.get('/xrpc/chat.bsky.convo.listConvos', async (req, res) => {
+    try {
+      const callerDid = getCallerDid(res)
+      const status = req.query.status
+      if (
+        status !== undefined &&
+        status !== 'accepted' &&
+        status !== 'request'
+      ) {
+        throw new ChatInputError('status must be accepted or request')
+      }
+      const limit = pageLimit(req.query.limit)
+      const kind = req.query.kind
+      if (kind !== undefined && kind !== 'direct' && kind !== 'group') {
+        throw new ChatInputError('kind must be direct or group')
+      }
+      const readState = req.query.readState
+      if (readState !== undefined && readState !== 'unread') {
+        throw new ChatInputError('readState must be unread')
+      }
+      const lockStatus = req.query.lockStatus
+      if (
+        lockStatus !== undefined &&
+        lockStatus !== 'unlocked' &&
+        lockStatus !== 'locked' &&
+        lockStatus !== 'locked-permanently'
+      ) {
+        throw new ChatInputError('Invalid lockStatus')
+      }
+      // @NOTE The legacy tables contain accepted memberships only.
+      if (
+        status === 'request' ||
+        lockStatus === 'locked' ||
+        lockStatus === 'locked-permanently'
+      ) {
+        return res.json({ convos: [] })
+      }
+      const page = await getAcceptedConvoPage(
+        db.pool,
+        callerDid,
+        limit,
+        kind,
+        req.query.cursor,
+        readState,
+        lockStatus,
+      )
+      const convos = await Promise.all(
+        page.ids.map((id) => buildConvoView(db.pool, id, callerDid)),
+      )
+      return res.json({ convos: convos.filter(Boolean), cursor: page.cursor })
+    } catch (error) {
+      return chatError(res, error)
+    }
+  })
+
+  router.get('/xrpc/chat.bsky.convo.getMessages', async (req, res) => {
+    try {
+      const callerDid = getCallerDid(res)
+      const convoId = req.query.convoId
+      if (typeof convoId !== 'string' || !convoId) {
+        throw new ChatInputError('convoId is required')
+      }
+      return res.json(
+        await getMessagePage(
           db.pool,
           callerDid,
-          limit,
-          kind,
-        )
-        const convos = await Promise.all(
-          convoIds.map((id) => buildConvoView(db.pool, id, callerDid)),
-        )
+          convoId,
+          pageLimit(req.query.limit),
+          req.query.cursor,
+        ),
+      )
+    } catch (error) {
+      return chatError(res, error)
+    }
+  })
 
-        return res.json({
-          convos: convos.filter(Boolean),
-        })
-      } catch (err: any) {
-        return res.status(500).json({
-          error: 'InternalServerError',
-          message: err?.message || 'Chat error',
-        })
+  router.post('/xrpc/chat.bsky.convo.sendMessage', async (req, res) => {
+    try {
+      const callerDid = getCallerDid(res)
+      const { convoId, message } = req.body || {}
+      if (
+        typeof convoId !== 'string' ||
+        !convoId ||
+        typeof message?.text !== 'string' ||
+        !message.text
+      ) {
+        throw new ChatInputError('convoId and message.text required')
       }
-    },
-  )
+      const saved = await withChatTransaction(db.pool, async (transaction) => {
+        await assertCanSend(transaction, convoId, callerDid)
+        return saveMessage(transaction, callerDid, convoId, message)
+      })
+      return res.json(saved)
+    } catch (error) {
+      return chatError(res, error)
+    }
+  })
 
-  router.get(
-    '/xrpc/chat.bsky.convo.getMessages',
-    async (req: Request, res: Response) => {
-      try {
-        const callerDid = getCallerDid(res)
-        const convoId = req.query.convoId as string
-        const limit = parseInt((req.query.limit as string) || '50', 10)
-        if (!convoId) {
-          return res
-            .status(400)
-            .json({ error: 'InvalidRequest', message: 'convoId is required' })
-        }
-
-        // Verify caller is member
-        const memberCheck = await db.pool.query(
-          'SELECT 1 FROM torah_appview.chat_member WHERE convo_id = $1 AND did = $2',
-          [convoId, callerDid],
+  router.post('/xrpc/chat.bsky.convo.sendMessageBatch', async (req, res) => {
+    try {
+      const callerDid = getCallerDid(res)
+      const items: Array<{ convoId: string; message: ChatMessageInput }> =
+        req.body?.items || []
+      if (
+        !Array.isArray(items) ||
+        items.length > 100 ||
+        items.some(
+          (item) =>
+            typeof item?.convoId !== 'string' ||
+            !item.convoId ||
+            typeof item.message?.text !== 'string' ||
+            !item.message.text,
         )
-        if (memberCheck.rows.length === 0) {
-          return res
-            .status(403)
-            .json({ error: 'Forbidden', message: 'Not a member of this convo' })
-        }
-
-        const msgsRes = await db.pool.query(
-          `SELECT id, rev, sender_did, text, facets, embed, sent_at
-         FROM torah_appview.chat_message
-         WHERE convo_id = $1 AND deleted = false
-         ORDER BY sent_at DESC, id DESC LIMIT $2`,
-          [convoId, limit],
+      ) {
+        throw new ChatInputError(
+          'Up to 100 items with convoId and message.text are required',
         )
-
-        const messages = msgsRes.rows.map((m: any) => ({
-          $type: 'chat.bsky.convo.defs#messageView',
-          id: m.id,
-          rev: m.rev,
-          text: m.text,
-          facets: m.facets || undefined,
-          embed: m.embed || undefined,
-          sender: { did: m.sender_did },
-          sentAt: m.sent_at.toISOString(),
-        }))
-
-        return res.json({ messages })
-      } catch (err: any) {
-        return res.status(500).json({
-          error: 'InternalServerError',
-          message: err?.message || 'Chat error',
-        })
       }
-    },
-  )
-
-  router.post(
-    '/xrpc/chat.bsky.convo.sendMessage',
-    async (req: Request, res: Response) => {
-      try {
-        const callerDid = getCallerDid(res)
-        const { convoId, message } = req.body || {}
-        if (!convoId || !message?.text) {
-          return res.status(400).json({
-            error: 'InvalidRequest',
-            message: 'convoId and message.text required',
-          })
-        }
-
-        await assertCanSend(db.pool, convoId, callerDid)
-
-        const msgId = `m_${TID.nextStr()}`
-        const rev = TID.nextStr()
-        const now = new Date()
-
-        await db.pool.query(
-          `INSERT INTO torah_appview.chat_message (id, convo_id, sender_did, rev, text, facets, embed, sent_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-          [
-            msgId,
-            convoId,
-            callerDid,
-            rev,
-            message.text,
-            message.facets ? JSON.stringify(message.facets) : null,
-            message.embed ? JSON.stringify(message.embed) : null,
-            now,
-          ],
-        )
-
-        await db.pool.query(
-          'UPDATE torah_appview.chat_convo SET rev = $1, updated_at = $2 WHERE id = $3',
-          [rev, now, convoId],
-        )
-
-        const messageView = {
-          $type: 'chat.bsky.convo.defs#messageView',
-          id: msgId,
-          rev,
-          text: message.text,
-          facets: message.facets || undefined,
-          embed: message.embed || undefined,
-          sender: { did: callerDid },
-          sentAt: now.toISOString(),
-        }
-
-        return res.json(messageView)
-      } catch (err: any) {
-        if (err instanceof ChatForbiddenError) {
-          return res
-            .status(403)
-            .json({ error: 'Forbidden', message: err.message })
-        }
-        return res.status(500).json({
-          error: 'InternalServerError',
-          message: err?.message || 'Chat error',
-        })
-      }
-    },
-  )
-
-  router.post(
-    '/xrpc/chat.bsky.convo.sendMessageBatch',
-    async (req: Request, res: Response) => {
-      try {
-        const callerDid = getCallerDid(res)
-        const items: Array<{
-          convoId: string
-          message: { text: string; facets?: unknown; embed?: unknown }
-        }> = req.body?.items || []
-        const results: unknown[] = []
-        if (
-          !Array.isArray(items) ||
-          items.some(
-            (item) =>
-              typeof item?.convoId !== 'string' ||
-              !item.convoId ||
-              typeof item.message?.text !== 'string' ||
-              !item.message.text,
-          )
-        ) {
-          return res.status(400).json({
-            error: 'InvalidRequest',
-            message: 'Each item requires convoId and message.text',
-          })
-        }
-        // @NOTE Authorize the entire batch before the first write.
+      const saved = await withChatTransaction(db.pool, async (transaction) => {
+        // @NOTE Authorize the entire batch before the first message write.
         for (const item of items) {
-          await assertCanSend(db.pool, item.convoId, callerDid)
+          await assertCanSend(transaction, item.convoId, callerDid)
         }
+        const messages = []
         for (const item of items) {
-          const { convoId, message } = item
-          const msgId = `m_${TID.nextStr()}`
-          const rev = TID.nextStr()
-          const now = new Date()
-
-          await db.pool.query(
-            `INSERT INTO torah_appview.chat_message (id, convo_id, sender_did, rev, text, facets, embed, sent_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-            [
-              msgId,
-              convoId,
+          messages.push(
+            await saveMessage(
+              transaction,
               callerDid,
-              rev,
-              message.text,
-              message.facets ? JSON.stringify(message.facets) : null,
-              message.embed ? JSON.stringify(message.embed) : null,
-              now,
-            ],
+              item.convoId,
+              item.message,
+            ),
           )
-
-          await db.pool.query(
-            'UPDATE torah_appview.chat_convo SET rev = $1, updated_at = $2 WHERE id = $3',
-            [rev, now, convoId],
-          )
-
-          results.push({
-            $type: 'chat.bsky.convo.defs#messageView',
-            id: msgId,
-            rev,
-            text: message.text,
-            facets: message.facets || undefined,
-            embed: message.embed || undefined,
-            sender: { did: callerDid },
-            sentAt: now.toISOString(),
-          })
         }
+        return messages
+      })
+      return res.json({ items: saved })
+    } catch (error) {
+      return chatError(res, error)
+    }
+  })
 
-        return res.json({ items: results })
-      } catch (err: unknown) {
-        if (err instanceof ChatAuthError) {
-          return res
-            .status(err.status)
-            .json({ error: 'AuthRequired', message: err.message })
-        }
-        if (err instanceof ChatForbiddenError) {
-          return res
-            .status(403)
-            .json({ error: 'Forbidden', message: err.message })
-        }
-        const message = err instanceof Error ? err.message : 'Chat error'
-        return res.status(500).json({ error: 'InternalServerError', message })
+  router.post('/xrpc/chat.bsky.convo.updateRead', async (req, res) => {
+    try {
+      const callerDid = getCallerDid(res)
+      const { convoId, messageId } = req.body || {}
+      if (typeof convoId !== 'string' || !convoId) {
+        throw new ChatInputError('convoId is required')
       }
-    },
-  )
-
-  router.post(
-    '/xrpc/chat.bsky.convo.updateRead',
-    async (req: Request, res: Response) => {
-      try {
-        const callerDid = getCallerDid(res)
-        const { convoId, messageId } = (req.body || {}) as {
-          convoId?: string
-          messageId?: string
-        }
-        if (!convoId) {
-          return res
-            .status(400)
-            .json({ error: 'InvalidRequest', message: 'convoId is required' })
-        }
-        await assertMembership(db.pool, convoId, callerDid)
-
+      if (
+        messageId !== undefined &&
+        (typeof messageId !== 'string' || !messageId)
+      ) {
+        throw new ChatInputError('messageId must be a non-empty string')
+      }
+      const convo = await withChatTransaction(db.pool, async (transaction) => {
+        await assertMembership(transaction, convoId, callerDid)
         let readId: string | null
         if (messageId !== undefined) {
-          if (typeof messageId !== 'string' || !messageId) {
-            return res.status(400).json({
-              error: 'InvalidRequest',
-              message: 'messageId must be a non-empty string',
-            })
-          }
-          const message = await db.pool.query(
+          const message = await transaction.query(
             'SELECT id FROM torah_appview.chat_message WHERE id = $1 AND convo_id = $2',
             [messageId, convoId],
           )
           if (message.rows.length === 0) {
-            return res.status(400).json({
-              error: 'InvalidRequest',
-              message: 'messageId does not belong to this conversation',
-            })
+            throw new ChatInputError(
+              'messageId does not belong to this conversation',
+            )
           }
           readId = messageId
         } else {
-          const latest = await db.pool.query(
+          const latest = await transaction.query(
             'SELECT id FROM torah_appview.chat_message WHERE convo_id = $1 ORDER BY sent_at DESC, id DESC LIMIT 1',
             [convoId],
           )
           readId = latest.rows[0]?.id ?? null
         }
-        await db.pool.query(
+        await transaction.query(
           'UPDATE torah_appview.chat_member SET last_read_message_id = $1 WHERE convo_id = $2 AND did = $3',
           [readId, convoId, callerDid],
         )
-
-        const convo = await buildConvoView(db.pool, convoId, callerDid)
-        return res.json({ convo })
-      } catch (err: unknown) {
-        if (err instanceof ChatAuthError) {
-          return res
-            .status(err.status)
-            .json({ error: 'AuthRequired', message: err.message })
+        if (readId) {
+          const rev = await nextChatRevision(transaction)
+          await updateConvoRevision(transaction, convoId, rev)
+          await appendChatEvent(
+            transaction,
+            rev,
+            convoId,
+            'logReadConvo',
+            readId,
+            [callerDid],
+          )
         }
-        if (err instanceof ChatForbiddenError) {
-          return res
-            .status(403)
-            .json({ error: 'Forbidden', message: err.message })
-        }
-        const message = err instanceof Error ? err.message : 'Chat error'
-        return res.status(500).json({ error: 'InternalServerError', message })
-      }
-    },
-  )
-
-  router.get('/xrpc/chat.bsky.convo.getLog', (_req: Request, res: Response) => {
-    res.json({ logs: [] })
+        return buildConvoView(transaction, convoId, callerDid)
+      })
+      return res.json({ convo })
+    } catch (error) {
+      return chatError(res, error)
+    }
   })
 
-  router.post(
-    '/xrpc/chat.bsky.convo.muteConvo',
-    async (req: Request, res: Response) => {
-      try {
-        const callerDid = getCallerDid(res)
-        const { convoId } = (req.body || {}) as { convoId?: string }
-        if (!convoId) {
-          return res
-            .status(400)
-            .json({ error: 'InvalidRequest', message: 'convoId is required' })
-        }
-        await assertMembership(db.pool, convoId, callerDid)
-        await db.pool.query(
-          'UPDATE torah_appview.chat_member SET muted = true WHERE convo_id = $1 AND did = $2',
-          [convoId, callerDid],
-        )
-        const convo = await buildConvoView(db.pool, convoId, callerDid)
-        return res.json({ convo })
-      } catch (err: unknown) {
-        if (err instanceof ChatAuthError) {
-          return res
-            .status(err.status)
-            .json({ error: 'AuthRequired', message: err.message })
-        }
-        if (err instanceof ChatForbiddenError) {
-          return res
-            .status(403)
-            .json({ error: 'Forbidden', message: err.message })
-        }
-        const message = err instanceof Error ? err.message : 'Chat error'
-        return res.status(500).json({ error: 'InternalServerError', message })
+  router.get('/xrpc/chat.bsky.convo.getLog', async (req, res) => {
+    try {
+      const cursor = req.query.cursor
+      if (cursor !== undefined && typeof cursor !== 'string') {
+        throw new ChatInputError('Invalid log cursor')
       }
-    },
-  )
+      return res.json(await getChatLog(db.pool, getCallerDid(res), cursor))
+    } catch (error) {
+      return chatError(res, error)
+    }
+  })
 
-  router.post(
-    '/xrpc/chat.bsky.convo.unmuteConvo',
-    async (req: Request, res: Response) => {
+  for (const muted of [true, false]) {
+    const method = muted ? 'muteConvo' : 'unmuteConvo'
+    router.post(`/xrpc/chat.bsky.convo.${method}`, async (req, res) => {
       try {
         const callerDid = getCallerDid(res)
-        const { convoId } = (req.body || {}) as { convoId?: string }
-        if (!convoId) {
-          return res
-            .status(400)
-            .json({ error: 'InvalidRequest', message: 'convoId is required' })
+        const { convoId } = req.body || {}
+        if (typeof convoId !== 'string' || !convoId) {
+          throw new ChatInputError('convoId is required')
         }
-        await assertMembership(db.pool, convoId, callerDid)
-        await db.pool.query(
-          'UPDATE torah_appview.chat_member SET muted = false WHERE convo_id = $1 AND did = $2',
-          [convoId, callerDid],
+        const convo = await withChatTransaction(
+          db.pool,
+          async (transaction) => {
+            await assertMembership(transaction, convoId, callerDid)
+            await transaction.query(
+              'UPDATE torah_appview.chat_member SET muted = $3 WHERE convo_id = $1 AND did = $2',
+              [convoId, callerDid, muted],
+            )
+            const rev = await nextChatRevision(transaction)
+            await updateConvoRevision(transaction, convoId, rev)
+            await appendChatEvent(
+              transaction,
+              rev,
+              convoId,
+              muted ? 'logMuteConvo' : 'logUnmuteConvo',
+              undefined,
+              [callerDid],
+            )
+            return buildConvoView(transaction, convoId, callerDid)
+          },
         )
-        const convo = await buildConvoView(db.pool, convoId, callerDid)
         return res.json({ convo })
-      } catch (err: unknown) {
-        if (err instanceof ChatAuthError) {
-          return res
-            .status(err.status)
-            .json({ error: 'AuthRequired', message: err.message })
-        }
-        if (err instanceof ChatForbiddenError) {
-          return res
-            .status(403)
-            .json({ error: 'Forbidden', message: err.message })
-        }
-        const message = err instanceof Error ? err.message : 'Chat error'
-        return res.status(500).json({ error: 'InternalServerError', message })
+      } catch (error) {
+        return chatError(res, error)
       }
-    },
-  )
+    })
+  }
 
-  router.post(
-    '/xrpc/chat.bsky.convo.leaveConvo',
-    async (req: Request, res: Response) => {
-      try {
-        const callerDid = getCallerDid(res)
-        const { convoId } = (req.body || {}) as { convoId?: string }
-        if (!convoId) {
-          return res
-            .status(400)
-            .json({ error: 'InvalidRequest', message: 'convoId is required' })
-        }
-        await assertMembership(db.pool, convoId, callerDid)
-        await db.pool.query(
+  router.post('/xrpc/chat.bsky.convo.leaveConvo', async (req, res) => {
+    try {
+      const callerDid = getCallerDid(res)
+      const { convoId } = req.body || {}
+      if (typeof convoId !== 'string' || !convoId) {
+        throw new ChatInputError('convoId is required')
+      }
+      const rev = await withChatTransaction(db.pool, async (transaction) => {
+        await assertMembership(transaction, convoId, callerDid)
+        await transaction.query(
           'DELETE FROM torah_appview.chat_member WHERE convo_id = $1 AND did = $2',
           [convoId, callerDid],
         )
-        return res.json({ convoId, rev: TID.nextStr() })
-      } catch (err: unknown) {
-        if (err instanceof ChatAuthError) {
-          return res
-            .status(err.status)
-            .json({ error: 'AuthRequired', message: err.message })
-        }
-        if (err instanceof ChatForbiddenError) {
-          return res
-            .status(403)
-            .json({ error: 'Forbidden', message: err.message })
-        }
-        const message = err instanceof Error ? err.message : 'Chat error'
-        return res.status(500).json({ error: 'InternalServerError', message })
-      }
-    },
-  )
+        // @NOTE Old deliveries cannot replay content or private state after rejoin.
+        await transaction.query(
+          `DELETE FROM torah_appview.chat_event_recipient AS recipient
+           USING torah_appview.chat_event AS event
+           WHERE recipient.rev = event.rev AND recipient.did = $1 AND event.convo_id = $2`,
+          [callerDid, convoId],
+        )
+        const revision = await nextChatRevision(transaction)
+        await updateConvoRevision(transaction, convoId, revision)
+        await appendChatEvent(
+          transaction,
+          revision,
+          convoId,
+          'logLeaveConvo',
+          undefined,
+          [callerDid],
+        )
+        return revision
+      })
+      return res.json({ convoId, rev })
+    } catch (error) {
+      return chatError(res, error)
+    }
+  })
 
   return router
 }

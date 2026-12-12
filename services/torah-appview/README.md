@@ -46,8 +46,69 @@ honor `includeGroupChats`, exclude unavailable or blocked direct peers
 
 Read markers belong to the same conversation and retain their position when
 a read message is deleted. Batch membership is checked before any message
-is written. The existing `getLog` endpoint remains an authenticated empty
-event log; this change does not add event-history storage.
+is written. Every batch commits its messages and event deliveries together.
+
+## Event delivery and reconnect
+
+`getLog` exposes a durable stream for the verified caller. Calling without a
+cursor returns an empty page and the actor's latest delivery revision, or the
+stable zero TID `2222222222222` when there have been no deliveries. Later calls
+return up to 100 events in ascending revision order. A client can reconnect by
+resuming after the last event revision it processed; replaying the same cursor
+returns the same committed events while the membership remains valid.
+
+Event and conversation revisions use the same sortable TID namespace. A singleton
+PostgreSQL head row is locked for the entire mutation transaction, including the
+commit. This serializes revision allocation and commit visibility across workers,
+preventing a polling client from advancing past an earlier uncommitted event.
+The stored head also preserves order after process restarts or clock regression.
+Startup raises it to at least the latest valid legacy message/conversation
+revision, without lowering an existing head.
+
+Conversation creation and messages deliver to every member, including the sender
+for another-client synchronization. Read, mute, unmute and leave events deliver
+only to the actor whose state changed. Events store message references, so reads
+hydrate the current message or deleted-message view without copying message text
+into another history table. Log reads require current membership except for the
+caller's own content-free leave marker. Leaving removes that actor's older
+deliveries for the conversation before recording the marker.
+
+The additive startup migration creates `chat_log_head`, `chat_event` and
+`chat_event_recipient`, plus pagination indexes. It does not invent historical
+events for pre-migration activity; clients obtain existing state from conversation
+and message queries. A rollback to a runtime without event writes leaves these
+tables intact but interrupts event completeness, so clients must refetch state
+when restoring the event-aware runtime. No automatic retention or cleanup job is
+installed. Backups must include all chat tables together.
+
+The head lock deliberately favors correct ordering over concurrent writer
+throughput. Capacity validation must include this changed chat write path before
+production rollout; historical read-only or synthetic load receipts do not prove
+its write capacity.
+
+## Message and conversation pagination
+
+`getMessages` and `listConvos` accept limits from 1 to 100, defaulting to 50. They
+return a cursor only when another row exists beyond the current page. Cursors
+bind to the actor, conversation or list filter, and preserve PostgreSQL timestamp
+microseconds plus the ID tie-breaker. History is ordered newest first and omits
+deleted messages; list filters retain the accepted-only model. New activity may
+move a conversation ahead of an existing list cursor, and the event stream lets
+clients refresh those changes.
+
+Unread list filtering uses the same incoming-message/read-marker ordering as the
+conversation view and includes muted conversations with unread messages. The
+legacy model contains no locked state, so locked-list filters return an empty
+page; `unlocked` returns the existing memberships. Cursors cannot move between
+different kind, read-state or lock-state filters.
+
+Existing clients may receive a log event before their first history request and
+send that event's raw TID as the history cursor. This is accepted only when the
+event belongs to this conversation and was delivered to the current caller.
+History then includes messages preceding that event, including when the first
+event was a read or mute action. Returned cursors remain scoped opaque values and
+retain the revision boundary on subsequent pages. A raw TID from another
+conversation or another actor's private event is not a valid history cursor.
 
 ## Direct conversation availability
 
@@ -65,9 +126,9 @@ prevent sending. The existing service has no group-creation implementation:
 Existing group membership records are preserved.
 
 New direct pairs use a full SHA256 identifier of the sorted, JSON-encoded DIDs;
-legacy conversation IDs are reused. A single SQL statement creates the conversation
-and both memberships atomically, with the existing primary key serializing
-simultaneous creation. Identifiers do not grant access: every conversation access
+legacy conversation IDs are reused. Conversation and membership creation are
+atomic with their begin event inside the chat mutation transaction. The existing
+primary key also prevents duplicate pairs. Identifiers do not grant access: every conversation access
 still requires verified membership. Request-list queries return an empty list
 because the legacy tables contain accepted memberships only. Direct/group list
 filters use actual membership counts, so direct-only clients do not receive groups.
@@ -78,7 +139,8 @@ Run from `services/torah-appview` after building workspace dependencies:
 
 ```sh
 pnpm test:unit
-TORAH_CHAT_TEST_DATABASE_URL=postgresql://user:password@127.0.0.1:15432/chat_test pnpm test
+TORAH_CHAT_TEST_DATABASE_URL=postgresql://user:password@127.0.0.1:15432/chat_test pnpm test tests/chat-unread-counts.test.ts
+TORAH_CHAT_EVENTS_TEST_DATABASE_URL=postgresql://user:password@127.0.0.1:15432/torah_chat_events_test pnpm test tests/chat-events.test.ts
 pnpm run verify:types
 ```
 
@@ -88,6 +150,13 @@ The SQL suite requires an isolated empty PostgreSQL database. It refuses an
 existing `torah_appview` schema and creates its fixtures inside transactions
 that are rolled back. Missing database configuration fails the SQL suite.
 No production credentials or message content are needed.
+
+The event suite uses a different empty loopback database because it verifies real
+commits through multiple connections and a separate router process. It creates
+and removes only its own fixture schema. It checks initialization, replay,
+restart persistence, concurrent commit order, page boundaries, membership/private
+state delivery, tombstone hydration and rollback of a failed delivery or batch.
+Run the two database suites separately or give each its own database.
 
 This package is intentionally excluded from the root Vitest unit workspace:
 its complete suite requires PostgreSQL, but no Redis service.
