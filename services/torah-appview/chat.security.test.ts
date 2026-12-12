@@ -84,10 +84,17 @@ type FixtureOptions = {
 function makePool(options: FixtureOptions = {}) {
   const queries: QueryCall[] = []
   const pool = {
+    async connect() {
+      return { query: pool.query.bind(pool), release() {} }
+    },
     query(sql: string, params: unknown[] = []) {
       queries.push({ sql, params })
       let rows: Record<string, unknown>[] = []
-      if (sql.includes('AS "callerActive"')) {
+      if (sql.includes('SELECT rev FROM torah_appview.chat_log_head')) {
+        rows = [{ rev: '3333333333333' }]
+      } else if (sql.startsWith('UPDATE torah_appview.chat_log_head')) {
+        rows = [{ rev: params[0] }]
+      } else if (sql.includes('AS "callerActive"')) {
         rows = [
           {
             callerActive: true,
@@ -104,7 +111,7 @@ function makePool(options: FixtureOptions = {}) {
         rows = options.active === false ? [] : [{ active: 1 }]
       } else if (sql.startsWith('SELECT did FROM torah_appview.chat_member')) {
         rows = params[0] === CONVO_AB ? [{ did: DID_A }, { did: DID_B }] : []
-      } else if (sql.includes('SELECT 1 FROM torah_appview.chat_member')) {
+      } else if (sql.startsWith('SELECT 1 FROM torah_appview.chat_member')) {
         if (
           params[0] === CONVO_AB &&
           [DID_A, DID_B].includes(String(params[1]))
@@ -113,7 +120,7 @@ function makePool(options: FixtureOptions = {}) {
         }
       } else if (sql.includes('WITH saved_convo AS')) {
         rows = [{ id: params[0] }]
-      } else if (sql.includes('SELECT c.id FROM torah_appview.chat_convo c')) {
+      } else if (sql.includes('FROM torah_appview.chat_convo c')) {
         rows = [{ id: CONVO_AB }]
       } else if (sql.includes('SELECT id, rev, created_at')) {
         rows = [
@@ -328,7 +335,7 @@ describe('chat authentication boundary', () => {
       await fixture.request('GET', '/xrpc/chat.bsky.convo.getLog', token),
     ).toEqual({
       status: 200,
-      body: { logs: [] },
+      body: { cursor: '2222222222222', logs: [] },
     })
   })
 
@@ -766,7 +773,14 @@ describe('accepted-only legacy conversation lists', () => {
         token,
       )
       expect(response.status).toBe(200)
-      expect(fixture.queries[0].params).toEqual([DID_A, 10, kind])
+      expect(fixture.queries[0].params).toEqual([
+        DID_A,
+        11,
+        kind,
+        null,
+        null,
+        false,
+      ])
     },
   )
 })
