@@ -73,6 +73,12 @@ Read markers belong to the same conversation and retain their position when
 a read message is deleted. Batch membership is checked before any message
 is written. Every batch commits its messages and event deliveries together.
 
+`updateAllRead` advances the caller's read markers to each conversation's latest
+visible message, including muted conversations, in one transaction. It returns
+the number of markers actually advanced and emits private read events. Repeating
+the operation without new activity returns zero. Request status returns zero
+under the same accepted-only storage model; it does not implement message requests.
+
 ## Event delivery and reconnect
 
 `getLog` exposes a durable stream for the verified caller. Calling without a
@@ -111,6 +117,38 @@ throughput. Capacity validation must include this changed chat write path before
 production rollout; historical read-only or synthetic load receipts do not prove
 its write capacity.
 
+## Private deletion and reactions
+
+`deleteMessageForSelf` stores an actor-specific hidden-message marker and a private
+delete event in the same transaction. History, last-message views and unread
+calculations exclude the message for that actor. Replaying earlier create, read
+or reaction events hydrates a deleted-message view without its text, facets,
+embed or reactions. Other members retain their original view. Repeated deletion
+returns the same tombstone without another delivery. This is server-side
+visibility removal for one actor; it does not recall copies already received by
+other clients or delete the peer's message record.
+
+Reactions are durable rows keyed by message, actor and emoji. The service accepts
+one RGI emoji grapheme of at most 64 UTF-8 bytes and at most five reactions per
+actor per message, matching the current client limit. Adds and removals are
+idempotent and only affect the caller's reaction. Adding enforces the existing
+active-account, accepted-chat and block policy; removing one's own reaction
+remains possible after a block. Reactions on messages hidden from the caller are
+rejected.
+
+Reaction events retain the changed reaction's metadata and hydrate the current
+message view. They go only to current members who have not hidden the message.
+The original message revision and timestamp never change, preserving message
+ordering and the native client's initial-history revision boundary.
+
+Startup adds `chat_message_hidden` and `chat_reaction`, then extends the existing
+event constraints and nullable reaction metadata columns once. It preserves old
+deliveries and message records. Back up these tables together with all existing
+chat tables. After actor-only deletions have been accepted, a runtime older than
+this migration is **not a privacy-safe rollback**: it does not consult the hidden
+markers and can expose the actor's removed content again. A rollback plan must
+retain these visibility rules or stop chat access while a forward fix is applied.
+
 ## Message and conversation pagination
 
 `getMessages` and `listConvos` accept limits from 1 to 100, defaulting to 50. They
@@ -134,6 +172,11 @@ History then includes messages preceding that event, including when the first
 event was a read or mute action. Returned cursors remain scoped opaque values and
 retain the revision boundary on subsequent pages. A raw TID from another
 conversation or another actor's private event is not a valid history cursor.
+
+`getConvoMembers` requires current membership and returns 1–100 members (default
+50), ordered by DID with a scoped keyset cursor. Cursors cannot be reused by a
+different actor or conversation. Member profiles reflect the indexed actor's
+handle and availability; the method does not enable group creation.
 
 ## Direct conversation availability
 
@@ -183,6 +226,12 @@ and removes only its own fixture schema. It checks initialization, replay,
 restart persistence, concurrent commit order, page boundaries, membership/private
 state delivery, tombstone hydration and rollback of a failed delivery or batch.
 Run the two database suites separately or give each its own database.
+
+The lifecycle cases additionally check member pagination, bulk reads, private
+deletion across every chat read path, replay of a reaction after deletion,
+idempotent and bounded per-actor reactions, legacy history cursors, block and
+incoming-message policy, transaction rollback and upgrade of the previous event
+schema. Returned views are checked against the pinned upstream Lexicons.
 
 The runtime suite needs a third empty loopback database. It runs the actual
 AppView and bsync migrations, starts the compiled service on ephemeral ports,

@@ -18,6 +18,7 @@ import {
 } from 'vitest'
 import { TID } from '@atproto/common'
 import { isValidTid } from '@atproto/syntax'
+import { lexicons } from '../../../packages/api/dist/client/lexicons.js'
 import {
   createChatRouter,
   getOrCreateDirectConvo,
@@ -712,5 +713,603 @@ describe('chat keyset pagination', () => {
         (await request(A, 'GET', 'listConvos', undefined, { lockStatus })).body,
       ).toEqual({ convos: [] })
     }
+  })
+})
+
+describe('member pages, private deletion and reactions', () => {
+  it('pages 105 members once, validates the pinned output and scopes cursors to the caller and conversation', async () => {
+    const convoId = await createConvo()
+    const additional = Array.from(
+      { length: 103 },
+      (_, index) =>
+        `did:plc:${'d'.repeat(22)}${String.fromCharCode(97 + Math.floor(index / 26))}${String.fromCharCode(97 + (index % 26))}`,
+    )
+    await pool.query(
+      'INSERT INTO torah_appview.chat_member (convo_id, did) SELECT $1, unnest($2::text[])',
+      [convoId, additional],
+    )
+    const members: string[] = []
+    let cursor: string | undefined
+    let firstCursor: string | undefined
+    for (const count of [50, 50, 5]) {
+      const result = await request(A, 'GET', 'getConvoMembers', undefined, {
+        convoId,
+        ...(cursor ? { cursor } : {}),
+      })
+      expect(result.status).toBe(200)
+      lexicons.assertValidXrpcOutput(
+        'chat.bsky.convo.getConvoMembers',
+        result.body,
+      )
+      expect(result.body.members).toHaveLength(count)
+      members.push(
+        ...result.body.members.map((member: { did: string }) => member.did),
+      )
+      cursor = result.body.cursor
+      firstCursor ??= cursor
+    }
+    expect(cursor).toBeUndefined()
+    expect(members).toEqual([A, B, ...additional].sort())
+    expect(new Set(members).size).toBe(105)
+    expect(
+      (
+        await request(B, 'GET', 'getConvoMembers', undefined, {
+          convoId,
+          cursor: firstCursor!,
+        })
+      ).status,
+    ).toBe(400)
+    expect(
+      (await request(C, 'GET', 'getConvoMembers', undefined, { convoId }))
+        .status,
+    ).toBe(403)
+    const other = await createConvo(A, C)
+    expect(
+      (
+        await request(A, 'GET', 'getConvoMembers', undefined, {
+          convoId: other,
+          cursor: firstCursor!,
+        })
+      ).status,
+    ).toBe(400)
+    expect(
+      (
+        await request(A, 'GET', 'getConvoMembers', undefined, {
+          convoId,
+          limit: '101',
+        })
+      ).status,
+    ).toBe(400)
+  })
+
+  it('marks only actual accepted memberships as read, including muted ones, with private idempotent events', async () => {
+    const ab = await createConvo()
+    const ac = await createConvo(A, C)
+    await request(B, 'POST', 'sendMessage', {
+      convoId: ab,
+      message: { text: 'incoming B' },
+    })
+    await request(C, 'POST', 'sendMessage', {
+      convoId: ac,
+      message: { text: 'incoming C' },
+    })
+    await request(A, 'POST', 'muteConvo', { convoId: ac })
+    const cursor = (await readLog(A)).cursor
+    const peerCursor = (await readLog(B)).cursor
+    expect(
+      (await request(A, 'POST', 'updateAllRead', { status: 'request' })).body,
+    ).toEqual({ updatedCount: 0 })
+    const result = await request(A, 'POST', 'updateAllRead', {
+      status: 'accepted',
+    })
+    expect(result.status).toBe(200)
+    expect(result.body).toEqual({ updatedCount: 2 })
+    lexicons.assertValidXrpcOutput('chat.bsky.convo.updateAllRead', result.body)
+    const log = await readLog(A, cursor)
+    expect(log.logs).toHaveLength(2)
+    expect(
+      log.logs.every(
+        (event: { $type: string }) =>
+          event.$type === 'chat.bsky.convo.defs#logReadConvo',
+      ),
+    ).toBe(true)
+    expect((await readLog(B, peerCursor)).logs).toEqual([])
+    expect(
+      (await request(A, 'GET', 'getUnreadCounts')).body.unreadAcceptedConvos,
+    ).toBe(0)
+    expect((await request(A, 'POST', 'updateAllRead', {})).body).toEqual({
+      updatedCount: 0,
+    })
+    expect((await readLog(A, log.cursor)).logs).toEqual([])
+    expect(
+      (await request(A, 'POST', 'updateAllRead', { status: 'invalid' })).status,
+    ).toBe(400)
+  })
+
+  it('hides a message only for its actor across history, last message, unread and durable replay', async () => {
+    const convoId = await createConvo()
+    const prior = await send(convoId, 'prior visible fixture')
+    await request(B, 'POST', 'updateRead', { convoId, messageId: prior.id })
+    const cursor = (await readLog(B)).cursor
+    const secret = await send(convoId, 'fixture hidden content')
+    await pool.query(
+      'UPDATE torah_appview.chat_message SET facets=$1, embed=$2 WHERE id=$3',
+      [
+        JSON.stringify([
+          {
+            index: { byteStart: 0, byteEnd: 7 },
+            features: [
+              {
+                $type: 'app.bsky.richtext.facet#link',
+                uri: 'https://fixture.invalid/hidden',
+              },
+            ],
+          },
+        ]),
+        JSON.stringify({
+          $type: 'app.bsky.embed.record#view',
+          record: {
+            $type: 'app.bsky.embed.record#viewNotFound',
+            uri: `at://${A}/app.bsky.feed.post/${secret.rev}`,
+            notFound: true,
+          },
+        }),
+        secret.id,
+      ],
+    )
+    expect(
+      (
+        await request(A, 'POST', 'addReaction', {
+          convoId,
+          messageId: secret.id,
+          value: '👍',
+        })
+      ).status,
+    ).toBe(200)
+    const peerCursor = (await readLog(A)).cursor
+    const deletion = await request(B, 'POST', 'deleteMessageForSelf', {
+      convoId,
+      messageId: secret.id,
+    })
+    expect(deletion.status).toBe(200)
+    lexicons.assertValidXrpcOutput(
+      'chat.bsky.convo.deleteMessageForSelf',
+      deletion.body,
+    )
+    expect(deletion.body.$type).toBe('chat.bsky.convo.defs#deletedMessageView')
+    const ownHistory = await request(B, 'GET', 'getMessages', undefined, {
+      convoId,
+    })
+    expect(
+      ownHistory.body.messages.map((message: { id: string }) => message.id),
+    ).toEqual([prior.id])
+    const ownConvo = await request(B, 'GET', 'getConvo', undefined, { convoId })
+    expect(ownConvo.body.convo.lastMessage.id).toBe(prior.id)
+    expect(ownConvo.body.convo.unreadCount).toBe(0)
+    expect(
+      (await request(B, 'GET', 'getUnreadCounts')).body.unreadAcceptedConvos,
+    ).toBe(0)
+    expect(
+      (
+        await request(B, 'GET', 'listConvos', undefined, {
+          readState: 'unread',
+        })
+      ).body.convos,
+    ).toEqual([])
+    const replay = await readLog(B, cursor)
+    expect(replay.logs.map((event: { $type: string }) => event.$type)).toEqual([
+      'chat.bsky.convo.defs#logCreateMessage',
+      'chat.bsky.convo.defs#logAddReaction',
+      'chat.bsky.convo.defs#logDeleteMessage',
+    ])
+    lexicons.assertValidXrpcOutput('chat.bsky.convo.getLog', replay)
+    for (const event of replay.logs) {
+      expect(event.message.$type).toBe(
+        'chat.bsky.convo.defs#deletedMessageView',
+      )
+      for (const field of ['text', 'facets', 'embed', 'reactions'])
+        expect(event.message).not.toHaveProperty(field)
+    }
+    expect(replay.logs[1].reaction.value).toBe('👍')
+    expect(
+      JSON.stringify([ownHistory.body, ownConvo.body, replay]),
+    ).not.toContain(secret.text)
+    expect((await readLog(A, peerCursor)).logs).toEqual([])
+    expect(
+      (await request(A, 'GET', 'getConvo', undefined, { convoId })).body.convo
+        .lastMessage.text,
+    ).toBe(secret.text)
+    expect(
+      (await request(A, 'GET', 'getMessages', undefined, { convoId })).body
+        .messages[0].text,
+    ).toBe(secret.text)
+    expect(
+      (
+        await pool.query(
+          'SELECT text, deleted FROM torah_appview.chat_message WHERE id=$1',
+          [secret.id],
+        )
+      ).rows,
+    ).toEqual([{ text: secret.text, deleted: false }])
+    expect(
+      (
+        await request(B, 'POST', 'deleteMessageForSelf', {
+          convoId,
+          messageId: secret.id,
+        })
+      ).body,
+    ).toEqual(deletion.body)
+    expect((await readLog(B, replay.cursor)).logs).toEqual([])
+    expect(
+      (
+        await request(B, 'POST', 'addReaction', {
+          convoId,
+          messageId: secret.id,
+          value: '👍',
+        })
+      ).body.error,
+    ).toBe('ReactionMessageDeleted')
+    expect(
+      (
+        await request(A, 'POST', 'addReaction', {
+          convoId,
+          messageId: secret.id,
+          value: '🎉',
+        })
+      ).status,
+    ).toBe(200)
+    expect((await readLog(B, replay.cursor)).logs).toEqual([])
+  })
+
+  it('does not allow a nonmember or a different conversation to delete or react to a message', async () => {
+    const convoId = await createConvo()
+    const message = await send(convoId)
+    const other = await createConvo(A, C)
+    for (const method of [
+      'deleteMessageForSelf',
+      'addReaction',
+      'removeReaction',
+    ]) {
+      const body = { convoId, messageId: message.id, value: '👍' }
+      expect((await request(C, 'POST', method, body)).status).toBe(403)
+      expect(
+        (await request(A, 'POST', method, { ...body, convoId: other })).status,
+      ).toBe(400)
+    }
+    expect(
+      (
+        await pool.query(
+          'SELECT COUNT(*)::int AS count FROM torah_appview.chat_message_hidden',
+        )
+      ).rows[0].count,
+    ).toBe(0)
+    expect(
+      (
+        await pool.query(
+          'SELECT COUNT(*)::int AS count FROM torah_appview.chat_reaction',
+        )
+      ).rows[0].count,
+    ).toBe(0)
+  })
+
+  it('persists idempotent per-actor reactions, returns current views, and replays add/remove metadata', async () => {
+    const convoId = await createConvo()
+    const message = await send(convoId)
+    const cursor = (await readLog(A)).cursor
+    const body = { convoId, messageId: message.id, value: '👍' }
+    const first = await request(A, 'POST', 'addReaction', body)
+    expect(first.status).toBe(200)
+    lexicons.assertValidXrpcOutput('chat.bsky.convo.addReaction', first.body)
+    expect((await request(A, 'POST', 'addReaction', body)).body).toEqual(
+      first.body,
+    )
+    expect((await readLog(A, cursor)).logs).toHaveLength(1)
+    const peer = await request(B, 'POST', 'addReaction', body)
+    expect(
+      peer.body.message.reactions.map(
+        (reaction: { sender: { did: string } }) => reaction.sender.did,
+      ),
+    ).toEqual([A, B])
+    const removed = await request(A, 'POST', 'removeReaction', body)
+    expect(removed.status).toBe(200)
+    lexicons.assertValidXrpcOutput(
+      'chat.bsky.convo.removeReaction',
+      removed.body,
+    )
+    expect(removed.body.message.reactions).toEqual(
+      peer.body.message.reactions.slice(1),
+    )
+    expect((await request(A, 'POST', 'removeReaction', body)).body).toEqual(
+      removed.body,
+    )
+    const replay = await readLog(A, cursor)
+    expect(replay.logs.map((event: { $type: string }) => event.$type)).toEqual([
+      'chat.bsky.convo.defs#logAddReaction',
+      'chat.bsky.convo.defs#logAddReaction',
+      'chat.bsky.convo.defs#logRemoveReaction',
+    ])
+    expect(replay.logs[2].reaction).toEqual(first.body.message.reactions[0])
+    expect(
+      replay.logs.every(
+        (event: { message: { reactions: unknown[] } }) =>
+          JSON.stringify(event.message.reactions) ===
+          JSON.stringify(removed.body.message.reactions),
+      ),
+    ).toBe(true)
+    lexicons.assertValidXrpcOutput('chat.bsky.convo.getLog', replay)
+    expect(
+      (await request(B, 'GET', 'getMessages', undefined, { convoId })).body
+        .messages[0].reactions,
+    ).toEqual(removed.body.message.reactions)
+    expect(
+      (
+        await pool.query(
+          'SELECT rev, sent_at FROM torah_appview.chat_message WHERE id=$1',
+          [message.id],
+        )
+      ).rows[0].rev,
+    ).toBe(message.rev)
+  })
+
+  it('enforces five reactions per actor without rejecting an already-present reaction', async () => {
+    const convoId = await createConvo()
+    const message = await send(convoId)
+    for (const value of ['👍', '❤️', '👨‍👩‍👧‍👦', '🇮🇱', '1️⃣']) {
+      expect(
+        (
+          await request(A, 'POST', 'addReaction', {
+            convoId,
+            messageId: message.id,
+            value,
+          })
+        ).status,
+      ).toBe(200)
+    }
+    expect(
+      (
+        await request(A, 'POST', 'addReaction', {
+          convoId,
+          messageId: message.id,
+          value: '👍',
+        })
+      ).status,
+    ).toBe(200)
+    expect(
+      (
+        await request(A, 'POST', 'addReaction', {
+          convoId,
+          messageId: message.id,
+          value: '🎉',
+        })
+      ).body.error,
+    ).toBe('ReactionLimitReached')
+    expect(
+      (
+        await request(B, 'POST', 'addReaction', {
+          convoId,
+          messageId: message.id,
+          value: '🎉',
+        })
+      ).status,
+    ).toBe(200)
+    await request(A, 'POST', 'removeReaction', {
+      convoId,
+      messageId: message.id,
+      value: '👍',
+    })
+    expect(
+      (
+        await request(A, 'POST', 'addReaction', {
+          convoId,
+          messageId: message.id,
+          value: '🎉',
+        })
+      ).status,
+    ).toBe(200)
+  })
+
+  test.each(['', 'a', '👍👍', 'A\u0301', '\u200d', 'x'.repeat(65)])(
+    'rejects non-emoji or multi-grapheme value %j',
+    async (value) => {
+      const result = await request(A, 'POST', 'addReaction', {
+        convoId: 'fixture',
+        messageId: 'fixture',
+        value,
+      })
+      expect(result.status).toBe(400)
+      expect(result.body.error).toBe('ReactionInvalidValue')
+    },
+  )
+
+  it('keeps legacy first-history and opaque continuation bounds stable after a later reaction', async () => {
+    const convoId = await createConvo()
+    const oldest = await send(convoId, 'oldest')
+    const target = await send(convoId, 'reacted')
+    const boundary = await send(convoId, 'boundary')
+    expect(
+      (
+        await request(A, 'POST', 'addReaction', {
+          convoId,
+          messageId: target.id,
+          value: '👍🏽',
+        })
+      ).status,
+    ).toBe(200)
+    const first = await request(B, 'GET', 'getMessages', undefined, {
+      convoId,
+      cursor: boundary.rev,
+      limit: '1',
+    })
+    expect(first.status).toBe(200)
+    expect(first.body.messages[0].id).toBe(target.id)
+    expect(first.body.messages[0].rev).toBe(target.rev)
+    expect(first.body.messages[0].reactions).toHaveLength(1)
+    const second = await request(B, 'GET', 'getMessages', undefined, {
+      convoId,
+      cursor: first.body.cursor,
+      limit: '1',
+    })
+    expect(second.body.messages[0].id).toBe(oldest.id)
+    const event = (await readLog(B, boundary.rev)).logs[0]
+    const fromReaction = await request(B, 'GET', 'getMessages', undefined, {
+      convoId,
+      cursor: event.rev,
+    })
+    expect(
+      fromReaction.body.messages.map((item: { id: string }) => item.id),
+    ).toEqual([boundary.id, target.id, oldest.id])
+  })
+
+  test.each(['addReaction', 'deleteMessageForSelf'])(
+    '%s rolls back state and head if its delivery fails',
+    async (method) => {
+      const convoId = await createConvo()
+      const message = await send(convoId, 'must remain visible')
+      const head = (
+        await pool.query('SELECT rev FROM torah_appview.chat_log_head')
+      ).rows
+      await pool.query(`
+      CREATE FUNCTION torah_appview.reject_lifecycle_delivery() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'fixture delivery failure'; END; $$;
+      CREATE TRIGGER reject_lifecycle_delivery BEFORE INSERT ON torah_appview.chat_event_recipient
+      FOR EACH ROW WHEN (NEW.did = '${B}') EXECUTE FUNCTION torah_appview.reject_lifecycle_delivery();
+    `)
+      expect(
+        (
+          await request(B, 'POST', method, {
+            convoId,
+            messageId: message.id,
+            value: '👍',
+          })
+        ).status,
+      ).toBe(500)
+      expect(
+        (await pool.query('SELECT rev FROM torah_appview.chat_log_head')).rows,
+      ).toEqual(head)
+      expect(
+        (
+          await pool.query(
+            'SELECT COUNT(*)::int AS count FROM torah_appview.chat_reaction',
+          )
+        ).rows[0].count,
+      ).toBe(0)
+      expect(
+        (
+          await pool.query(
+            'SELECT COUNT(*)::int AS count FROM torah_appview.chat_message_hidden',
+          )
+        ).rows[0].count,
+      ).toBe(0)
+      expect(
+        (await request(B, 'GET', 'getMessages', undefined, { convoId })).body
+          .messages[0].text,
+      ).toBe(message.text)
+    },
+  )
+
+  it('rolls back all read markers if any private read delivery fails', async () => {
+    const ab = await createConvo()
+    const ac = await createConvo(A, C)
+    await request(B, 'POST', 'sendMessage', {
+      convoId: ab,
+      message: { text: 'B fixture' },
+    })
+    await request(C, 'POST', 'sendMessage', {
+      convoId: ac,
+      message: { text: 'C fixture' },
+    })
+    const head = (
+      await pool.query('SELECT rev FROM torah_appview.chat_log_head')
+    ).rows
+    await pool.query(`
+      CREATE FUNCTION torah_appview.reject_read_delivery() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'fixture read failure'; END; $$;
+      CREATE TRIGGER reject_read_delivery BEFORE INSERT ON torah_appview.chat_event_recipient
+      FOR EACH ROW WHEN (NEW.did = '${A}') EXECUTE FUNCTION torah_appview.reject_read_delivery();
+    `)
+    expect((await request(A, 'POST', 'updateAllRead', {})).status).toBe(500)
+    expect(
+      (await pool.query('SELECT rev FROM torah_appview.chat_log_head')).rows,
+    ).toEqual(head)
+    expect(
+      (
+        await pool.query(
+          'SELECT last_read_message_id FROM torah_appview.chat_member WHERE did=$1',
+          [A],
+        )
+      ).rows,
+    ).toEqual([{ last_read_message_id: null }, { last_read_message_id: null }])
+  })
+
+  it('retains existing incoming-message and block policy for reactions while allowing own removal', async () => {
+    const convoId = await createConvo()
+    const message = await send(convoId)
+    const body = { convoId, messageId: message.id, value: '👍' }
+    expect((await request(A, 'POST', 'addReaction', body)).status).toBe(200)
+    await pool.query(
+      'INSERT INTO torah_appview.actor_block (creator, "subjectDid") VALUES ($1, $2)',
+      [B, A],
+    )
+    expect(
+      (await request(A, 'POST', 'addReaction', { ...body, value: '🎉' }))
+        .status,
+    ).toBe(403)
+    expect((await request(A, 'POST', 'removeReaction', body)).status).toBe(200)
+    await pool.query('DELETE FROM torah_appview.actor_block')
+    await pool.query('UPDATE torah_appview.record SET json=$1 WHERE uri=$2', [
+      JSON.stringify({ allowIncoming: 'none' }),
+      `at://${B}/chat.bsky.actor.declaration/self`,
+    ])
+    // Existing accepted pairs remain available; the new-chat preference still
+    // prevents a different actor from creating a pair with this recipient.
+    expect((await request(A, 'POST', 'addReaction', body)).status).toBe(200)
+    expect(
+      (
+        await request(C, 'POST', 'getConvoForMembers', {
+          members: [B],
+        })
+      ).status,
+    ).toBe(403)
+    expect(
+      (
+        await request(A, 'POST', 'sendMessage', {
+          convoId,
+          message: { text: 'existing accepted pair' },
+        })
+      ).status,
+    ).toBe(200)
+  })
+
+  it('upgrades the previous event schema without losing committed deliveries or messages', async () => {
+    const convoId = await createConvo()
+    const cursor = (await readLog(B)).cursor
+    const message = await send(convoId, 'preserved across upgrade')
+    await pool.query(`
+      DROP TABLE torah_appview.chat_message_hidden, torah_appview.chat_reaction;
+      ALTER TABLE torah_appview.chat_event DROP CONSTRAINT chat_event_reaction_check;
+      ALTER TABLE torah_appview.chat_event DROP COLUMN reaction_value, DROP COLUMN reaction_did, DROP COLUMN reaction_created_at;
+      ALTER TABLE torah_appview.chat_event DROP CONSTRAINT chat_event_kind_check;
+      ALTER TABLE torah_appview.chat_event DROP CONSTRAINT chat_event_check;
+      ALTER TABLE torah_appview.chat_event ADD CONSTRAINT chat_event_kind_check CHECK (kind IN ('logBeginConvo', 'logCreateMessage', 'logReadConvo', 'logMuteConvo', 'logUnmuteConvo', 'logLeaveConvo'));
+      ALTER TABLE torah_appview.chat_event ADD CONSTRAINT chat_event_check CHECK ((kind IN ('logCreateMessage', 'logReadConvo')) = (message_id IS NOT NULL));
+    `)
+    await initChatTables(pool)
+    const replay = await readLog(B, cursor)
+    expect(replay.logs).toHaveLength(1)
+    expect(replay.logs[0].message.text).toBe(message.text)
+    expect(
+      (
+        await request(B, 'POST', 'addReaction', {
+          convoId,
+          messageId: message.id,
+          value: '👍',
+        })
+      ).status,
+    ).toBe(200)
+    await initChatTables(pool)
+    expect(
+      (await request(B, 'GET', 'getMessages', undefined, { convoId })).body
+        .messages[0].reactions,
+    ).toHaveLength(1)
   })
 })
