@@ -52,7 +52,12 @@ export function createMiddleware(
       const options = ImageUriBuilder.getOptions(path)
       const outputType = getMime(options.format)
 
-      const cacheKey = [options.did, options.cid, options.preset].join('::')
+      const cacheKey = [
+        options.did,
+        options.cid,
+        options.preset,
+        options.format,
+      ].join('::')
 
       // Cached flow
 

@@ -22,7 +22,12 @@ export class ImageProcessingServerInvalidator implements ImageInvalidator {
           options.cid.toString(),
           options.preset,
         ].join('::')
-        await this.cache.clear(cacheKey)
+        // @NOTE Include the format-less entry left by rolling upgrades.
+        await Promise.all([
+          this.cache.clear(cacheKey),
+          this.cache.clear(`${cacheKey}::jpeg`),
+          this.cache.clear(`${cacheKey}::webp`),
+        ])
       }),
     )
     const rejection = results.find(
