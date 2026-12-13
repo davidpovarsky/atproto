@@ -140,6 +140,7 @@ export type PluginType = ReturnType<typeof makePlugin>
 export const makePlugin = (
   db: Database,
   background: BackgroundQueue<Database>,
+  aggregateInTransaction = false,
 ) => {
   return new RecordProcessor(db, background, {
     schema: app.bsky.feed.like.main,
@@ -149,6 +150,7 @@ export const makePlugin = (
     notifsForInsert,
     notifsForDelete,
     updateAggregates,
+    aggregateInTransaction,
   })
 }
 

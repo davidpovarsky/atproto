@@ -10,7 +10,11 @@ import * as bsync from '@atproto/bsync'
 import { TID } from '@atproto/common'
 import { Secp256k1Keypair } from '@atproto/crypto'
 import { AtUri } from '@atproto/syntax'
-import { createServiceJwt } from '@atproto/xrpc-server'
+import {
+  MessageFrame,
+  XrpcStreamServer,
+  createServiceJwt,
+} from '@atproto/xrpc-server'
 import { cidForLex } from '../../../packages/lex/lex-cbor/dist/index.js'
 import type { LexMap } from '../../../packages/lex/lex-data/dist/index.js'
 import { WriteOpAction } from '../../../packages/repo/dist/index.js'
@@ -60,6 +64,16 @@ const it = test.extend(
     )
     stack.defer(() => source.closeAllConnections())
     await once(source.listen(0, '127.0.0.1'), 'listening')
+    const sourceStream = stack.use(
+      new XrpcStreamServer({
+        server: source,
+        path: '/xrpc/com.atproto.sync.subscribeRepos',
+        handler: async function* (_req, signal) {
+          yield* [] // A valid subscribed stream with no content fixtures.
+          if (!signal.aborted) await once(signal, 'abort')
+        },
+      }),
+    )
     const sourceUrl = `http://127.0.0.1:${(source.address() as AddressInfo).port}`
     const key = await Secp256k1Keypair.create({ exportable: true })
     const runtime = stack.use(
@@ -79,7 +93,12 @@ const it = test.extend(
     const address = runtime.appview.server?.address() as AddressInfo
     const cleanup = stack.move()
     onCleanup(() => cleanup.disposeAsync())
-    return { ...runtime, pool, url: `http://127.0.0.1:${address.port}` }
+    return {
+      ...runtime,
+      pool,
+      sourceStream,
+      url: `http://127.0.0.1:${address.port}`,
+    }
   },
 )
 
@@ -259,56 +278,88 @@ const sharedPostTest = it.extend(
 )
 
 describe('integrated independent AppView runtime', () => {
-  it('refuses push registration honestly when the real runtime has no Courier', async ({
-    runtime,
-  }) => {
-    const did = 'did:plc:pppppppppppppppppppppppp'
-    const key = await Secp256k1Keypair.create()
-    const cache = runtime.dataplane.idResolver.did.cache
-    assert(cache)
-    await using cleanup = new AsyncDisposableStack()
-    cleanup.defer(() => cache.clearEntry(did))
-    // @NOTE Only this identity document is a fixture. The request traverses
-    // real HTTP, the scoped verifier and the runtime's actual local dataplane.
-    await cache.cacheDid(did, {
-      id: did,
-      verificationMethod: [
-        {
-          id: `${did}#atproto`,
-          type: 'Multikey',
-          controller: did,
-          publicKeyMultibase: key.did().slice('did:key:'.length),
-        },
-      ],
-    })
-    expect(runtime.appview.ctx.courierClient).toBeUndefined()
-    expect(runtime.appview.ctx.cfg.courierUrl).toBeUndefined()
-    expect(runtime.appview.ctx.cfg.courierIgnoreBadTls).toBe(false)
-    for (const name of ['registerPush', 'unregisterPush']) {
-      const method = `app.bsky.notification.${name}`
-      const token = await createServiceJwt({
-        iss: did,
-        aud: runtime.appview.ctx.cfg.serverDid,
-        lxm: method,
-        keypair: key,
+  sharedPostTest(
+    'reports failed repository ingestion as unhealthy and recovers after an explicit restart',
+    async ({ runtime }) => {
+      await expect.poll(() => runtime.sourceStream.wss.clients.size).toBe(1)
+      const frame = new MessageFrame(
+        { name: 'OutdatedCursor' },
+        { type: '#info' },
+      )
+      try {
+        for (const client of runtime.sourceStream.wss.clients)
+          client.send(frame.toBytes())
+        await expect.poll(() => Boolean(runtime.repoSub.failure)).toBe(true)
+        const response = await fetch(`${runtime.url}/xrpc/_health`)
+        expect(response.status).toBe(503)
+        expect(response.headers.get('cache-control')).toBe('no-store')
+        expect(await response.json()).toEqual({
+          version: 'torah-social',
+          error: 'Repository subscription unavailable',
+          recoveryRequired: true,
+        })
+        expect(runtime.repoSub.getCursor()).toBe(0)
+      } finally {
+        await runtime.repoSub.restart()
+      }
+      await expect.poll(() => runtime.sourceStream.wss.clients.size).toBe(1)
+      expect(runtime.repoSub.failure).toBeUndefined()
+      expect((await fetch(`${runtime.url}/xrpc/_health`)).status).toBe(200)
+    },
+  )
+
+  sharedPostTest(
+    'refuses push registration honestly when the real runtime has no Courier',
+    async ({ runtime }) => {
+      const did = 'did:plc:pppppppppppppppppppppppp'
+      const key = await Secp256k1Keypair.create()
+      const cache = runtime.dataplane.idResolver.did.cache
+      assert(cache)
+      await using cleanup = new AsyncDisposableStack()
+      cleanup.defer(() => cache.clearEntry(did))
+      // @NOTE Only this identity document is a fixture. The request traverses
+      // real HTTP, the scoped verifier and the runtime's actual local dataplane.
+      await cache.cacheDid(did, {
+        id: did,
+        verificationMethod: [
+          {
+            id: `${did}#atproto`,
+            type: 'Multikey',
+            controller: did,
+            publicKeyMultibase: key.did().slice('did:key:'.length),
+          },
+        ],
       })
-      const response = await fetch(`${runtime.url}/xrpc/${method}`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          serviceDid: runtime.appview.ctx.cfg.serverDid,
-          platform: 'ios',
-          appId: 'test.torah.synthetic',
-          token: 'synthetic-local-token-not-a-device-token',
-        }),
-      })
-      expect(response.status).toBe(501)
-      expect((await response.json()).error).toBe('MethodNotImplemented')
-    }
-  }, 30_000)
+      expect(runtime.appview.ctx.courierClient).toBeUndefined()
+      expect(runtime.appview.ctx.cfg.courierUrl).toBeUndefined()
+      expect(runtime.appview.ctx.cfg.courierIgnoreBadTls).toBe(false)
+      for (const name of ['registerPush', 'unregisterPush']) {
+        const method = `app.bsky.notification.${name}`
+        const token = await createServiceJwt({
+          iss: did,
+          aud: runtime.appview.ctx.cfg.serverDid,
+          lxm: method,
+          keypair: key,
+        })
+        const response = await fetch(`${runtime.url}/xrpc/${method}`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            serviceDid: runtime.appview.ctx.cfg.serverDid,
+            platform: 'ios',
+            appId: 'test.torah.synthetic',
+            token: 'synthetic-local-token-not-a-device-token',
+          }),
+        })
+        expect(response.status).toBe(501)
+        expect((await response.json()).error).toBe('MethodNotImplemented')
+      }
+    },
+    30_000,
+  )
 
   sharedPostTest(
     'migrates and starts the real local AppView while retaining authenticated chat',
@@ -883,7 +934,12 @@ describe('actual local AppView shared-post presentation', () => {
         expect(condition(), label).toBe(true)
       }
       try {
-        for (let i = 0; i < runtime.db.pool.options.max!; i++)
+        // The durable subscription owns one nontransactional lease in this pool.
+        await waitFor(
+          () => runtime.db.pool.idleCount + 1 === runtime.db.pool.totalCount,
+          'only the subscription lease should remain checked out before saturation',
+        )
+        for (let i = 0; i < runtime.db.pool.options.max! - 1; i++)
           held.push(await runtime.db.pool.connect())
         const response = await posts.export(pair.recipient, controller.signal)
         expect(response.status).toBe(200)
@@ -918,7 +974,7 @@ describe('actual local AppView shared-post presentation', () => {
       await waitFor(
         () =>
           runtime.db.pool.waitingCount === 0 &&
-          runtime.db.pool.idleCount === runtime.db.pool.totalCount,
+          runtime.db.pool.idleCount + 1 === runtime.db.pool.totalCount,
         'cancelled dataplane work must drain after the owned held clients release',
       )
       expect(runtime.chatDb.pool.waitingCount).toBe(0)

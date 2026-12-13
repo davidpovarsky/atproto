@@ -32,6 +32,7 @@ type RecordProcessorOptions<TSchema extends l.RecordSchema, TRow> = {
     replacedBy: TRow | null,
   ) => { notifs: Notif[]; toDelete: string[] }
   updateAggregates?: (db: DatabaseSchema, obj: TRow) => Promise<void>
+  aggregateInTransaction?: boolean
   promoteDuplicateOnDelete?: boolean
 }
 
@@ -87,7 +88,7 @@ export class RecordProcessor<TSchema extends l.RecordSchema, TRow> {
       timestamp,
     )
     if (inserted) {
-      this.aggregateOnCommit(inserted)
+      await this.aggregateOnCommit(inserted)
       if (!opts?.disableNotifs) {
         await this.handleNotifs({ inserted })
       }
@@ -164,7 +165,7 @@ export class RecordProcessor<TSchema extends l.RecordSchema, TRow> {
       // If a record was updated but hadn't been indexed yet, treat it like a plain insert.
       return this.insertRecord(uri, cid, obj, timestamp)
     }
-    this.aggregateOnCommit(deleted)
+    await this.aggregateOnCommit(deleted)
     const inserted = await this.options.insertFn(
       this.db,
       uri,
@@ -177,7 +178,7 @@ export class RecordProcessor<TSchema extends l.RecordSchema, TRow> {
         'Record update failed: removed from index but could not be replaced',
       )
     }
-    this.aggregateOnCommit(inserted)
+    await this.aggregateOnCommit(inserted)
     if (!opts?.disableNotifs) {
       await this.handleNotifs({ inserted, deleted })
     }
@@ -194,7 +195,7 @@ export class RecordProcessor<TSchema extends l.RecordSchema, TRow> {
       .execute()
     const deleted = await this.options.deleteFn(this.db, uri)
     if (!deleted) return
-    this.aggregateOnCommit(deleted)
+    await this.aggregateOnCommit(deleted)
     if (cascading) {
       await this.db
         .deleteFrom('duplicate_record')
@@ -229,7 +230,7 @@ export class RecordProcessor<TSchema extends l.RecordSchema, TRow> {
         found.indexedAt,
       )
       if (inserted) {
-        this.aggregateOnCommit(inserted)
+        await this.aggregateOnCommit(inserted)
       }
       await this.handleNotifs({ deleted, inserted: inserted ?? undefined })
     }
@@ -296,9 +297,14 @@ export class RecordProcessor<TSchema extends l.RecordSchema, TRow> {
     return !!threadMute
   }
 
-  aggregateOnCommit(indexed: TRow) {
+  async aggregateOnCommit(indexed: TRow) {
     const { updateAggregates } = this.options
     if (!updateAggregates) return
+    if (this.options.aggregateInTransaction) {
+      this.appDb.assertTransaction()
+      await updateAggregates(this.db, indexed)
+      return
+    }
     this.appDb.onCommit(() => {
       this.background.add((db) => updateAggregates(db.db, indexed))
     })

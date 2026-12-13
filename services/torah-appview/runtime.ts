@@ -136,6 +136,15 @@ export async function startTorahAppView(options: TorahAppViewOptions) {
 
   const accountAuthenticator = createChatAuthenticator(appview.ctx.authVerifier)
   const serviceRouter = Router()
+  serviceRouter.get('/xrpc/_health', (_req, res, next) => {
+    if (repoSub.running) return next()
+    res.setHeader('Cache-Control', 'no-store')
+    res.status(503).json({
+      version: 'torah-social',
+      error: 'Repository subscription unavailable',
+      recoveryRequired: Boolean(repoSub.failure),
+    })
+  })
   serviceRouter.use(
     createPushAvailabilityRouter(
       Boolean(appview.ctx.courierClient),
@@ -164,6 +173,7 @@ export async function startTorahAppView(options: TorahAppViewOptions) {
     service: options.repoProvider,
     db,
     idResolver: dataplane.idResolver,
+    durableCursor: true,
   })
   stack.use(repoSub)
   await appview.start()

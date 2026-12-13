@@ -531,3 +531,63 @@ endpoint is mounted with authentication after real upstream migrations.
 
 This package is intentionally excluded from the root Vitest unit workspace:
 its complete suite requires PostgreSQL, but no Redis service.
+
+## Durable repository subscription
+
+The Torah runtime opts into strict, sequential repository ingestion. Each
+complete stream frame must parse and finish its indexing work before the saved
+cursor advances. Post/reply, like, repost and follow counts are completed in the
+same transaction as their corresponding record mutations. The default upstream
+`RepoSubscription` and `Firehose` behavior stays unchanged for other callers.
+
+Checkpoints use the existing `subscription` table, keyed by the exact configured
+repository service and `com.atproto.sync.subscribeRepos`. Versioned state is
+validated on startup. An existing malformed or unsupported state is rejected;
+it is never reset to zero. A first use creates an explicit zero cursor. One
+checked-out AppView-pool connection owns a session advisory lock and serializes
+checkpoint compare-and-swap updates. A competing local writer is refused.
+The cursor exposed by the runtime is the last successful database save, not the
+runner's earlier in-memory value. Losing the checkpoint connection stops the
+subscription. This is a single-writer arrangement, not distributed fencing.
+
+The runtime still has a maximum of 19 database connections: four for chat, ten
+for AppView/dataplane, and five for bsync. The checkpoint lease reserves one of
+the ten AppView connections, leaving nine for ordinary AppView work. Startup
+cancellation must release a connection acquired after stop/destroy was requested.
+Stop/destroy still await the pending pool acquisition; they prevent the late
+subscription from starting but do not promise immediate or bounded shutdown
+while every pool slot remains unavailable. Tests release the held slot before
+awaiting shutdown. Dataplane saturation checks account for the reserved slot.
+
+A parse, index, derived-count or checkpoint failure stops before any later frame
+is acknowledged. HTTP `/xrpc/_health` then returns 503 with a recovery-required
+indicator; successful health alone does not prove catch-up or snapshot recovery.
+An explicit subscription/service restart creates a fresh runner from the saved
+cursor. Replaying an already-applied but unacknowledged frame is intentional:
+this is at-least-once ingestion, not an exactly-once claim. No automatic skip,
+checkpoint deletion, public source fallback or protection bypass is added.
+
+A verifiably empty initial repository sync is accepted. A nonempty or
+inconsistent sync, an empty reset inconsistent with indexed state, a `tooBig`
+commit, missing requested operation data, an unsupported frame, or an expired
+cursor is a recovery-required stop. Full snapshot/expired-window resynchronization
+is still an open acceptance gate. Do not force progress by editing or deleting a
+checkpoint. An existing deployment must establish its source/checkpoint/backup
+alignment and a supported replay window before rollout. Stop the prior writer
+before changing binaries; older binaries ignore this checkpoint and failure
+boundary and are not an accepted durable-ingestion rollback target.
+
+The existing unauthenticated-commit parser setting is unchanged. This work does
+not claim full cryptographic repository-chain validation. The focused strict
+parser tests separately exercise actual signed repos through its authenticated
+mode, but the Torah runtime does not silently switch modes.
+
+Focused protocol/SQL tests live in
+`packages/bsky/tests/durable-subscription.test.ts`. They use the official empty
+SQL fixture and an owned loopback stream with real signed repositories, not a
+PDS. They cover partial frames, failures and retry, real process termination
+before checkpoint commit, connection loss, startup cancellation, local lease
+ownership and bounded replay measurements. The integrated runtime suite uses
+one shared fixture chain so its health/push and presentation tests cannot open
+the same guarded schemas twice. Actual PDS/client integration, production
+performance and snapshot recovery remain separate gates.

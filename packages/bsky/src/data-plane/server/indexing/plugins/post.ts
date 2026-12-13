@@ -658,6 +658,7 @@ export type PluginType = ReturnType<typeof makePlugin>
 export function makePlugin(
   db: Database,
   background: BackgroundQueue<Database>,
+  aggregateInTransaction = false,
 ): PostRecordProcessor {
   return new PostRecordProcessor(db, background, {
     schema: app.bsky.feed.post.main,
@@ -667,6 +668,7 @@ export function makePlugin(
     notifsForInsert,
     notifsForDelete,
     updateAggregates,
+    aggregateInTransaction,
   })
 }
 

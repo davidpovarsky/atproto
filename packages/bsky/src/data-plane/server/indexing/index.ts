@@ -70,14 +70,23 @@ export class IndexingService {
     public db: Database,
     public idResolver: IdResolver,
     public background: BackgroundQueue<Database>,
+    private readonly aggregateInTransaction = false,
   ) {
     this.records = {
-      post: Post.makePlugin(this.db, this.background),
+      post: Post.makePlugin(this.db, this.background, aggregateInTransaction),
       threadGate: Threadgate.makePlugin(this.db, this.background),
       postGate: Postgate.makePlugin(this.db, this.background),
-      like: Like.makePlugin(this.db, this.background),
-      repost: Repost.makePlugin(this.db, this.background),
-      follow: Follow.makePlugin(this.db, this.background),
+      like: Like.makePlugin(this.db, this.background, aggregateInTransaction),
+      repost: Repost.makePlugin(
+        this.db,
+        this.background,
+        aggregateInTransaction,
+      ),
+      follow: Follow.makePlugin(
+        this.db,
+        this.background,
+        aggregateInTransaction,
+      ),
       profile: Profile.makePlugin(this.db, this.background),
       list: List.makePlugin(this.db, this.background),
       listItem: ListItem.makePlugin(this.db, this.background),
@@ -101,7 +110,12 @@ export class IndexingService {
 
   transact(txn: Database) {
     txn.assertTransaction()
-    return new IndexingService(txn, this.idResolver, this.background)
+    return new IndexingService(
+      txn,
+      this.idResolver,
+      this.background,
+      this.aggregateInTransaction,
+    )
   }
 
   async indexRecord(
