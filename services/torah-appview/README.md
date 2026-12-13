@@ -444,6 +444,51 @@ an older service leaves rows intact but removes report acceptance; it must not b
 presented as a functioning moderation inbox. Existing chat privacy guards remain
 mandatory during any rollback.
 
+## Private reporter receipt inbox
+
+The local `tools.ozone.inbox.listReports` and `getReport` methods return only
+receipts submitted by the authenticated, locally indexed account. The existing
+AppView read verifier checks the signed method/audience; `updateSeen` requires
+its write-service scope. A different `did` preview is forbidden. A foreign ID
+and a missing ID share the canonical `NotFound` response. No staff role or
+moderator access is inferred from a service token.
+
+Each view carries the existing local service DID, original receipt ID, submitted
+reason, normalized subject reference and database creation time. Local receipts
+are immutable and unresolved, so `status` is `pending` and `updatedAt` equals
+`createdAt`. No resolution, enforcement action, account status or copied content
+is fabricated. A caller may still read its own historical reference after the
+subject is removed or its chat membership ends; this never rehydrates the target
+or exposes a message/post body. Extra fields in an older stored reference are
+stripped from presentation.
+
+Pages accept the pinned `all`, `pending`, `resolved` and `unread` filters and
+created/updated ascending/descending sorts. A resolved filter is empty because
+no resolution model has written such a state. Limits are 1–100, default 50, with
+the upstream integer-query decoder retained. Opaque keysets bind the verified
+actor, filter and sort, preserving PostgreSQL microseconds and the receipt ID.
+Current read state is evaluated for each request; marking a page read can remove
+it from a later unread-filtered request.
+
+`updateSeen` supports only the `reports` section. It stores the caller's actual
+read watermark in the additive `torah_inbox_seen` table, clamps a requested
+future time to database time, and never regresses an existing marker. Concurrent
+updates serialize through the row upsert. Mixed unsupported sections fail before
+any state is written; database failures roll back. The response follows commit.
+These methods use the existing four-connection chat pool; runtime capacity stays
+19 connections. Back up seen state with `torah_report` and the other service
+schemas. Older binaries preserve these rows but do not expose the inbox or read
+state; they are not a feature-preserving rollback.
+
+An unread receipt filter is distinct from inbox notification delivery. Upstream's
+notification count depends on real resolution/reopen/action events. This service
+has no such event ledger, so `getUnreadCount`, notification preferences,
+actioned-subject/account status and appeal methods return typed 501
+`MethodNotImplemented`. A submitted report is not counted as a moderator event,
+and these methods never return a fabricated count or action success. All inbox
+responses are private/no-store at this service. No public transport, staff review,
+notification delivery or complete client journey is implied by this capability.
+
 ## Chat notification preferences
 
 The authenticated `chat.bsky.notification.getPreferences` and `putPreferences`
@@ -469,6 +514,7 @@ TORAH_CHAT_TEST_DATABASE_URL=postgresql://user:password@127.0.0.1:15432/chat_tes
 TORAH_CHAT_EVENTS_TEST_DATABASE_URL=postgresql://user:password@127.0.0.1:15432/torah_chat_events_test pnpm test tests/chat-events.test.ts
 TORAH_APPVIEW_RUNTIME_TEST_DATABASE_URL=postgresql://user:password@127.0.0.1:15432/torah_appview_runtime_test pnpm test tests/runtime.test.ts
 TORAH_REPORT_TEST_DATABASE_URL=postgresql://user:password@127.0.0.1:15432/torah_report_test pnpm test tests/reports.test.ts
+TORAH_INBOX_TEST_DATABASE_URL=postgresql://user:password@127.0.0.1:15432/torah_inbox_test pnpm test tests/inbox.test.ts
 pnpm run verify:types
 ```
 
@@ -518,7 +564,7 @@ additional router accepts only fixture-owned header actors; real signed verifier
 coverage remains in the separate security suite. The declared repository source
 is an empty local fixture: this suite does not certify firehose content ingestion
 or the complete PDS chat proxy/client journey.
-The dedicated CI workflow creates all four separate databases.
+The dedicated CI workflow creates all five separate databases.
 
 The report suite uses its own empty loopback database and real HTTP requests
 with P256/Secp256k1 service tokens verified by the installed AuthVerifier. Its
@@ -528,6 +574,14 @@ validation, local actor scope, exact record CIDs, private visibility and a
 concurrent hide, bounded input, rollback, legacy-data preservation and persistence
 through a separate Node process. The full runtime suite also verifies that the
 endpoint is mounted with authentication after real upstream migrations.
+
+The inbox suite uses its own empty loopback database. Each test owns its SQL
+schema, pool and HTTP server through a disposable Vitest fixture, including
+cleanup after setup failures. Real signed scope, caller privacy, reference-only
+views, microsecond keysets, committed read state, concurrent updates, rollback
+and new-connection persistence are verified. The compiled runtime suite checks
+the mounted routes after real upstream migrations. These fixtures do not stand
+in for PDS proxying, Web/Native interaction or moderator operations.
 
 This package is intentionally excluded from the root Vitest unit workspace:
 its complete suite requires PostgreSQL, but no Redis service.

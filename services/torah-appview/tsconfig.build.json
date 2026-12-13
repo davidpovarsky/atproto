@@ -9,6 +9,7 @@
     "./push.ts",
     "./chat.ts",
     "./image-compat.ts",
+    "./inbox.ts",
   ],
   "references": [
     {

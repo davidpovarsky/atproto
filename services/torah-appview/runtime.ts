@@ -8,6 +8,7 @@ import { createChatAuthenticator } from './chat-auth.ts'
 import { createChatPresentationFactory } from './chat-embeds.ts'
 import { createChatRouter, initChatTables } from './chat.ts'
 import { installAvatarThumbnailAlias } from './image-compat.ts'
+import { createInboxRouter, initInboxTables } from './inbox.ts'
 import {
   type CourierOptions,
   createPushAvailabilityRouter,
@@ -50,6 +51,7 @@ export async function startTorahAppView(options: TorahAppViewOptions) {
   await db.migrateToLatestOrThrow()
   await initChatTables(db.pool)
   await initReportTables(db.pool)
+  await initInboxTables(db.pool)
   // Presentation queries use the AppView dataplane pool. Keep held chat export
   // snapshots/writers in a separate bounded pool so they cannot starve it.
   const chatDb = new bsky.Database({
@@ -152,6 +154,7 @@ export async function startTorahAppView(options: TorahAppViewOptions) {
     ),
   )
   serviceRouter.use(createReportsRouter(chatDb, accountAuthenticator))
+  serviceRouter.use(createInboxRouter(chatDb, accountAuthenticator, serverDid))
   serviceRouter.use(
     createChatRouter(
       chatDb,

@@ -383,21 +383,117 @@ describe('integrated independent AppView runtime', () => {
         },
       )
       expect(anonymousReport.status).toBe(401)
+      const anonymousInbox = await fetch(
+        `${runtime.url}/xrpc/tools.ozone.inbox.listReports`,
+      )
+      expect(anonymousInbox.status).toBe(401)
       expect(runtime.bsyncService.ctx.dataplaneClients).toHaveLength(1)
       expect(runtime.appview.ctx.cfg.dataplaneIgnoreBadTls).toBe(false)
       expect(runtime.appview.ctx.cfg.bsyncIgnoreBadTls).toBe(false)
       const tables = await runtime.pool.query(`
       SELECT to_regclass('torah_appview.chat_event') AS event,
              to_regclass('torah_bsync.operation') AS operation,
-             to_regclass('torah_appview.torah_report') AS report
+             to_regclass('torah_appview.torah_report') AS report,
+             to_regclass('torah_appview.torah_inbox_seen') AS inbox
     `)
       expect(tables.rows[0]).toEqual({
         event: 'torah_appview.chat_event',
         operation: 'torah_bsync.operation',
         report: 'torah_appview.torah_report',
+        inbox: 'torah_appview.torah_inbox_seen',
       })
     },
     30_000,
+  )
+
+  sharedPostTest(
+    'serves actual own report receipts and seen state through the mounted runtime router',
+    async ({ runtime, posts }) => {
+      const did = await posts.actor('reporter fixture')
+      const target = await posts.actor('reported fixture')
+      const key = await Secp256k1Keypair.create()
+      const cache = runtime.dataplane.idResolver.did.cache
+      assert(cache)
+      await using cleanup = new AsyncDisposableStack()
+      cleanup.defer(() => cache.clearEntry(did))
+      await cache.cacheDid(did, {
+        id: did,
+        verificationMethod: [
+          {
+            id: `${did}#atproto`,
+            type: 'Multikey',
+            controller: did,
+            publicKeyMultibase: key.did().slice('did:key:'.length),
+          },
+        ],
+      })
+      const call = async (method: string, body?: unknown, query?: string) => {
+        const token = await createServiceJwt({
+          iss: did,
+          aud: runtime.appview.ctx.cfg.serverDid,
+          lxm: method,
+          keypair: key,
+        })
+        const response = await fetch(
+          `${runtime.url}/xrpc/${method}${query ?? ''}`,
+          {
+            method: body === undefined ? 'GET' : 'POST',
+            headers: {
+              authorization: `Bearer ${token}`,
+              ...(body === undefined
+                ? {}
+                : { 'content-type': 'application/json' }),
+            },
+            body: body === undefined ? undefined : JSON.stringify(body),
+          },
+        )
+        const data = await response.json()
+        if (response.status === 200)
+          lexicons.assertValidXrpcOutput(method, data)
+        return {
+          status: response.status,
+          data,
+          cache: response.headers.get('cache-control'),
+        }
+      }
+      const sent = await call('com.atproto.moderation.createReport', {
+        reasonType: 'com.atproto.moderation.defs#reasonOther',
+        subject: { $type: 'com.atproto.admin.defs#repoRef', did: target },
+      })
+      expect(sent.status).toBe(200)
+      const listed = await call('tools.ozone.inbox.listReports')
+      expect(listed.status).toBe(200)
+      expect(listed.cache).toBe('no-store')
+      expect(listed.data.reports).toHaveLength(1)
+      expect(listed.data.reports[0]).toMatchObject({
+        id: sent.data.id,
+        src: runtime.appview.ctx.cfg.modServiceDid,
+        status: 'pending',
+        isRead: false,
+      })
+      const detail = await call(
+        'tools.ozone.inbox.getReport',
+        undefined,
+        `?id=${sent.data.id}`,
+      )
+      expect(detail.data.report.subject).toEqual(sent.data.subject)
+      const marked = await call('tools.ozone.inbox.updateSeen', {
+        sections: ['reports'],
+      })
+      expect(marked.status).toBe(200)
+      expect(
+        (
+          await call(
+            'tools.ozone.inbox.listReports',
+            undefined,
+            '?filter=unread',
+          )
+        ).data.reports,
+      ).toEqual([])
+      const unavailable = await call('tools.ozone.inbox.getUnreadCount')
+      expect(unavailable.status).toBe(501)
+      expect(unavailable.data.error).toBe('MethodNotImplemented')
+    },
   )
 
   sharedPostTest(
