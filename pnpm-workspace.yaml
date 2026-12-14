@@ -25,6 +25,13 @@ minimumReleaseAgeExclude:
   - '@did-plc/lib@1.0.0'
 
 overrides:
+  # https://github.com/advisories/GHSA-68fv-2mgg-jv7q
+  'source-map-js@<1.2.2': '1.2.2'
+  # https://github.com/advisories/GHSA-2883-xcg3-v3hh
+  'js-yaml@>=4.0.0 <4.3.2': '4.3.2'
+  # https://github.com/advisories/GHSA-23c5-xmqv-rm74
+  'minimatch@>=5.0.0 <5.1.8': '5.1.8'
+  'eslint-plugin-n@17.15.0>minimatch': '9.0.9'
   cookie: ^0.7.2
   # https://github.com/advisories/GHSA-fjxv-7rqg-78g4
   'form-data@<2.5.4': '>=2.5.4'

@@ -28,6 +28,7 @@ Things worth testing or researching before deciding whether to implement them.
 
 ## Open Questions
 
+- Minimatch GHSA-g3hv-75wg-m249 still covers the 7.x-10.x dependency lines and has no same-major backport. Audit the glob consumers and validate an upgrade to 11.x separately; backports for the earlier advisories do not close this remaining issue.
 - The current upstream AppView auth API uses `standardRead()` / `standardWriteService()` and `auth/verifier.js`; the Torah service adapter and its actual-verifier fixture must migrate together before accepting an upstream-based runtime. Preserve per-method authorization and the bare chat service DID as an alternate audience.
 - `@atproto/bsync` now requires `dataplane.urls` / TLS configuration. Keep the independent loopback topology explicit when upgrading the Torah service; an absent `dataplane` object fails during startup.
 - Before building Torah service images from the updated workspace, align the pinned pnpm/Node versions, service `files` field, codegen, and notification/feed configuration with upstream. A clean source merge alone does not establish startup, migration, or deployment compatibility.
