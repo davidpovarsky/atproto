@@ -1,5 +1,41 @@
 # @atproto/crypto
 
+## 0.5.9
+
+### Patch Changes
+
+- [#6031](https://github.com/bluesky-social/atproto/pull/6031) [`209184e`](https://github.com/bluesky-social/atproto/commit/209184efa72fe60e6374bed5a8e9ad07bf9e0838) Thanks [@matthieusieben](https://github.com/matthieusieben)! - Add `hmacSha256()`, plus `hkdfExtractSha256()` and `hkdfExpandSha256()` for the extract and expand steps of HKDF-SHA256 (RFC 5869).
+
+- [#6031](https://github.com/bluesky-social/atproto/pull/6031) [`209184e`](https://github.com/bluesky-social/atproto/commit/209184efa72fe60e6374bed5a8e9ad07bf9e0838) Thanks [@matthieusieben](https://github.com/matthieusieben)! - Add `P256Keypair#ecdh()`, returning the x-coordinate of the ECDH shared point with another P-256 public key.
+
+- [#6031](https://github.com/bluesky-social/atproto/pull/6031) [`209184e`](https://github.com/bluesky-social/atproto/commit/209184efa72fe60e6374bed5a8e9ad07bf9e0838) Thanks [@matthieusieben](https://github.com/matthieusieben)! - Add a `format` option (`'compact'` or `'der'`) to `VerifyOptions`, so a `verifySignature()` caller can accept high-S signatures (`allowMalleableSig`) while still requiring compact encoding.
+
+## 0.5.8
+
+### Patch Changes
+
+- [#5948](https://github.com/bluesky-social/atproto/pull/5948) [`ce37237`](https://github.com/bluesky-social/atproto/commit/ce37237663b7ea87e8cc04cb995377d0ee5d2efd) Thanks [@matthieusieben](https://github.com/matthieusieben)! - Export the `DidKey` type (`` `did:key:${string}` ``), returned by `formatDidKey()` and `formatDidVerificationMethod()`.
+
+- [#5948](https://github.com/bluesky-social/atproto/pull/5948) [`ce37237`](https://github.com/bluesky-social/atproto/commit/ce37237663b7ea87e8cc04cb995377d0ee5d2efd) Thanks [@matthieusieben](https://github.com/matthieusieben)! - Add `formatDidVerificationMethod()` to convert a DID document verification method (`Multikey`, `EcdsaSecp256r1VerificationKey2019` or `EcdsaSecp256k1VerificationKey2019`) into a `did:key`.
+
+## 0.5.7
+
+### Patch Changes
+
+- [#5583](https://github.com/bluesky-social/atproto/pull/5583) [`f8ed258`](https://github.com/bluesky-social/atproto/commit/f8ed25853dc91a16639decfaee2e0dcbb60808cd) Thanks [@haileyok](https://github.com/haileyok)! - Reject base58btc-encoded public keys longer than 128 characters before decoding them.
+
+## 0.5.6
+
+### Patch Changes
+
+- [#5556](https://github.com/bluesky-social/atproto/pull/5556) [`5019f55`](https://github.com/bluesky-social/atproto/commit/5019f5537317ee75ad4527db212bc27c3085fe67) Thanks [@dependabot](https://github.com/apps/dependabot)! - build(deps-dev): bump the dev-dependencies group across 1 directory with 25 updates
+
+## 0.5.5
+
+### Patch Changes
+
+- [#5488](https://github.com/bluesky-social/atproto/pull/5488) [`fe4087e`](https://github.com/bluesky-social/atproto/commit/fe4087ecb7a7cc53c7081c9f97d49121e5251c36) Thanks [@dependabot](https://github.com/apps/dependabot)! - Bump the dev-dependencies group across 1 directory with 30 updates
+
 ## 0.5.4
 
 ### Patch Changes

@@ -5,7 +5,14 @@ import type {
   HandleString,
   ISODatetimeString,
 } from '@atproto/syntax'
-import type { Account, DeviceMetadata, Session } from './types.js'
+import type {
+  Account,
+  AuthorizationTerms,
+  DeviceMetadata,
+  EmailString,
+  IdentifierString,
+  Session,
+} from './types.js'
 
 export type { DidString }
 
@@ -108,6 +115,16 @@ export type ApiEndpoints = {
     input: ConfirmEmailVerificationInput
     output: ConfirmEmailVerificationOutput
   }
+  '/enable-email-otp': {
+    method: 'POST'
+    input: EnableEmailAuthFactorInput
+    output: EnableEmailAuthFactorOutput
+  }
+  '/disable-email-otp': {
+    method: 'POST'
+    input: DisableEmailAuthFactorInput
+    output: DisableEmailAuthFactorOutput
+  }
   '/update-handle': {
     method: 'POST'
     input: UpdateHandleInput
@@ -153,6 +170,15 @@ export type ApiEndpoints = {
     input: ConfirmAccountDeletionInput
     output: { success: true }
   }
+  /**
+   * The terms the account must agree to before consenting to the current
+   * authorization request. Empty when there are none.
+   */
+  '/consent-terms': {
+    method: 'POST'
+    input: ConsentTermsInput
+    output: { terms: AuthorizationTerms[] }
+  }
   '/consent': {
     method: 'POST'
     input: ConsentInput
@@ -178,10 +204,11 @@ export type EphemeralToken = SignedJwt
 
 export type SignInInput = {
   locale: string
-  username: string
+  identifier: IdentifierString
   password: string
   emailOtp?: string
   remember?: boolean
+  hcaptchaToken?: string
 }
 
 export type SignInOutput = {
@@ -191,9 +218,10 @@ export type SignInOutput = {
 
 export type SignUpInput = {
   locale: string
-  handle: string
-  email: string
+  handle: HandleString
+  email: EmailString
   password: string
+  remember?: boolean
   inviteCode?: string
   hcaptchaToken?: string
 }
@@ -204,17 +232,19 @@ export type SignUpOutput = {
 }
 
 export type SignOutInput = {
-  did: DidString | DidString[]
+  did: DidString
 }
 
 export type InitiatePasswordResetInput = {
   locale: string
-  email: string
+  identifier: IdentifierString
+  hcaptchaToken?: string
 }
 
 export type ConfirmResetPasswordInput = {
   token: string
   password: string
+  hcaptchaToken?: string
 }
 
 export type InitiateEmailUpdateInput = {
@@ -249,6 +279,25 @@ export type ConfirmEmailVerificationInput = {
 }
 
 export type ConfirmEmailVerificationOutput = {
+  account: Account
+}
+
+export type EnableEmailAuthFactorInput = {
+  did: DidString
+  locale?: string
+}
+
+export type DisableEmailAuthFactorInput = {
+  did: DidString
+  token?: string
+  locale?: string
+}
+
+export type EnableEmailAuthFactorOutput = {
+  account: Account
+}
+
+export type DisableEmailAuthFactorOutput = {
   account: Account
 }
 
@@ -317,6 +366,15 @@ export type RevokeOAuthSessionInput = {
 export type ConsentInput = {
   did: DidString
   scope?: string
+  /**
+   * The ids of the terms the user agreed to, out of those listed by
+   * `/consent-terms`.
+   */
+  acceptedTerms?: string[]
+}
+
+export type ConsentTermsInput = {
+  did: DidString
 }
 
 export type RejectInput = Record<string, never>

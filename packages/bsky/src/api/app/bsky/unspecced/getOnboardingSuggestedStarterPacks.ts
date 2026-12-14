@@ -1,7 +1,7 @@
 import { mapDefined, noUndefinedVals } from '@atproto/common'
-import type { Client } from '@atproto/lex'
+import type { Client } from '@atproto/lex-client'
 import { AtUri, type AtUriString, type DidString } from '@atproto/syntax'
-import { MethodNotImplementedError, type Server } from '@atproto/xrpc-server'
+import type { Server } from '@atproto/xrpc-server'
 import type { AppContext } from '../../../../context.js'
 import {
   type HydrateCtx,
@@ -16,6 +16,7 @@ import {
   type SkeletonFn,
   createPipeline,
 } from '../../../../pipeline.js'
+import { getAtprotoPassthroughHeaders } from '../../../../util/headers.js'
 import type { Views } from '../../../../views/index.js'
 
 export default function (server: Server, ctx: AppContext) {
@@ -26,16 +27,19 @@ export default function (server: Server, ctx: AppContext) {
     presentation,
   )
   server.add(app.bsky.unspecced.getOnboardingSuggestedStarterPacks, {
-    auth: ctx.authVerifier.standardOptional,
+    auth: ctx.authVerifier.standardReadOptional(),
     handler: async ({ auth, params, req, signal }) => {
       const viewer = auth.credentials.iss
       const labelers = ctx.reqLabelers(req)
-      const hydrateCtx = await ctx.hydrator.createContext({ labelers, viewer })
+      const hydrateCtx = await ctx.hydrator.createContext({
+        xrpcEndpoint:
+          app.bsky.unspecced.getOnboardingSuggestedStarterPacks.$lxm,
+        labelers,
+        viewer,
+      })
       const headers = noUndefinedVals({
         'accept-language': req.headers['accept-language'],
-        'x-bsky-topics': Array.isArray(req.headers['x-bsky-topics'])
-          ? req.headers['x-bsky-topics'].join(',')
-          : req.headers['x-bsky-topics'],
+        ...getAtprotoPassthroughHeaders(req),
       })
       const result = await getOnboardingSuggestedStarterPacks(
         {
@@ -59,11 +63,11 @@ const skeleton: SkeletonFn<Context, Params, SkeletonState> = async (
 ): Promise<SkeletonState> => {
   const { params, ctx } = input
 
-  if (!ctx.topicsClient) {
+  if (!ctx.irisClient) {
     return { starterPacks: [] }
   }
 
-  const skeleton = await ctx.topicsClient.call(
+  const skeleton = await ctx.irisClient.call(
     app.bsky.unspecced.getOnboardingSuggestedStarterPacksSkeleton,
     { limit: params.limit, viewer: params.hydrateCtx.viewer ?? undefined },
     { headers: params.headers, signal: params.signal },
@@ -102,6 +106,7 @@ const noBlocks: RulesFn<Context, Params, SkeletonState> = (input) => {
 
   const blocks = hydration.bidirectionalBlocks?.get(viewer)
   const filteredSkeleton: SkeletonState = {
+    ...skeleton,
     starterPacks: skeleton.starterPacks.filter((uri) => {
       try {
         return !blocks?.get(new AtUri(uri).did)
@@ -126,13 +131,14 @@ const presentation: PresentationFn<
     starterPacks: mapDefined(skeleton.starterPacks, (uri) =>
       ctx.views.starterPack(uri, hydration),
     ),
+    recIdStr: skeleton.recIdStr,
   }
 }
 
 type Context = {
   hydrator: Hydrator
   views: Views
-  topicsClient: Client | undefined
+  irisClient: Client | undefined
 }
 
 type Params = app.bsky.unspecced.getOnboardingSuggestedStarterPacks.$Params & {

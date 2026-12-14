@@ -1,12 +1,8 @@
 import type { Insertable } from 'kysely'
 import { chunkArray } from '@atproto/common'
-import {
-  type Cid,
-  type l,
-  lexParse,
-  lexStringify,
-  parseCid,
-} from '@atproto/lex'
+import { type Cid, parseCid } from '@atproto/lex-data'
+import { lexParse, lexStringify } from '@atproto/lex-json'
+import type { l } from '@atproto/lex-schema'
 import { AtUri } from '@atproto/syntax'
 import type { BackgroundQueue } from '../background.js'
 import type { DatabaseSchema } from '../db/database-schema.js'
@@ -36,6 +32,7 @@ type RecordProcessorOptions<TSchema extends l.RecordSchema, TRow> = {
     replacedBy: TRow | null,
   ) => { notifs: Notif[]; toDelete: string[] }
   updateAggregates?: (db: DatabaseSchema, obj: TRow) => Promise<void>
+  aggregateInTransaction?: boolean
   promoteDuplicateOnDelete?: boolean
 }
 
@@ -43,9 +40,9 @@ type Notif = Insertable<Notification>
 
 export class RecordProcessor<TSchema extends l.RecordSchema, TRow> {
   constructor(
-    private appDb: Database,
-    private background: BackgroundQueue<Database>,
-    private options: RecordProcessorOptions<TSchema, TRow>,
+    protected appDb: Database,
+    protected background: BackgroundQueue<Database>,
+    protected options: RecordProcessorOptions<TSchema, TRow>,
   ) {}
 
   get db() {
@@ -91,7 +88,7 @@ export class RecordProcessor<TSchema extends l.RecordSchema, TRow> {
       timestamp,
     )
     if (inserted) {
-      this.aggregateOnCommit(inserted)
+      await this.aggregateOnCommit(inserted)
       if (!opts?.disableNotifs) {
         await this.handleNotifs({ inserted })
       }
@@ -134,6 +131,16 @@ export class RecordProcessor<TSchema extends l.RecordSchema, TRow> {
         indexedAt: timestamp,
       })
       .execute()
+    await this.replaceIndexedRecord(uri, cid, obj, timestamp, opts)
+  }
+
+  protected async replaceIndexedRecord(
+    uri: AtUri,
+    cid: Cid,
+    obj: l.InferInput<TSchema>,
+    timestamp: string,
+    opts?: { disableNotifs?: boolean },
+  ) {
     // If the updated record was a dupe, update dupe info for it
     const dupe = await this.options.findDuplicate(this.db, uri, obj)
     if (dupe) {
@@ -158,7 +165,7 @@ export class RecordProcessor<TSchema extends l.RecordSchema, TRow> {
       // If a record was updated but hadn't been indexed yet, treat it like a plain insert.
       return this.insertRecord(uri, cid, obj, timestamp)
     }
-    this.aggregateOnCommit(deleted)
+    await this.aggregateOnCommit(deleted)
     const inserted = await this.options.insertFn(
       this.db,
       uri,
@@ -171,7 +178,7 @@ export class RecordProcessor<TSchema extends l.RecordSchema, TRow> {
         'Record update failed: removed from index but could not be replaced',
       )
     }
-    this.aggregateOnCommit(inserted)
+    await this.aggregateOnCommit(inserted)
     if (!opts?.disableNotifs) {
       await this.handleNotifs({ inserted, deleted })
     }
@@ -188,7 +195,7 @@ export class RecordProcessor<TSchema extends l.RecordSchema, TRow> {
       .execute()
     const deleted = await this.options.deleteFn(this.db, uri)
     if (!deleted) return
-    this.aggregateOnCommit(deleted)
+    await this.aggregateOnCommit(deleted)
     if (cascading) {
       await this.db
         .deleteFrom('duplicate_record')
@@ -223,7 +230,7 @@ export class RecordProcessor<TSchema extends l.RecordSchema, TRow> {
         found.indexedAt,
       )
       if (inserted) {
-        this.aggregateOnCommit(inserted)
+        await this.aggregateOnCommit(inserted)
       }
       await this.handleNotifs({ deleted, inserted: inserted ?? undefined })
     }
@@ -290,9 +297,14 @@ export class RecordProcessor<TSchema extends l.RecordSchema, TRow> {
     return !!threadMute
   }
 
-  aggregateOnCommit(indexed: TRow) {
+  async aggregateOnCommit(indexed: TRow) {
     const { updateAggregates } = this.options
     if (!updateAggregates) return
+    if (this.options.aggregateInTransaction) {
+      this.appDb.assertTransaction()
+      await updateAggregates(this.db, indexed)
+      return
+    }
     this.appDb.onCommit(() => {
       this.background.add((db) => updateAggregates(db.db, indexed))
     })

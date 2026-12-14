@@ -4,7 +4,7 @@ import {
   type IdResolver,
   parseToAtprotoDocument,
 } from '@atproto/identity'
-import type { Cid } from '@atproto/lex'
+import type { Cid } from '@atproto/lex-data'
 import {
   RepoVerificationError,
   cborToLexRecord,
@@ -38,9 +38,19 @@ export type FirehoseOptions = {
 
   runner?: EventRunner // should only set getCursor *or* runner
 
+  /**
+   * Stop at the first unaccepted frame and await its runner before reading the
+   * next one. A durable consumer must recreate its runner from its last saved
+   * cursor before retrying. The default keeps the existing best-effort behavior.
+   */
+  errorMode?: 'continue' | 'halt'
+
   service?: string
   subscriptionReconnectDelay?: number
-  /** Exponential-backoff ceiling for reconnects, in seconds. */
+  /**
+   * Ceiling of the exponential backoff's base for reconnects, in seconds. Each
+   * delay is jittered by ±50% around its base.
+   */
   maxReconnectSeconds?: number
   /** Heartbeat interval; omit to use the default. */
   heartbeatIntervalMs?: number
@@ -61,6 +71,7 @@ export class Firehose {
   private sub: Subscription<com.atproto.sync.subscribeRepos.$Message>
   private abortController: AbortController
   private destoryDefer: Deferrable
+  private haltError?: Error
   private matchCollection: ((col: string) => boolean) | null = null
 
   constructor(public opts: FirehoseOptions) {
@@ -98,6 +109,12 @@ export class Firehose {
       heartbeatIntervalMs: opts.heartbeatIntervalMs,
       headers: opts.headers,
       signal: this.abortController.signal,
+      onReconnectError: (cause) => {
+        if (this.opts.errorMode !== 'halt') return
+        this.haltError = new FirehoseSubscriptionError(cause)
+        this.opts.onError(this.haltError)
+        this.abortController.abort()
+      },
       getParams: async () => {
         let cursor: number | undefined
         if (this.opts.runner) {
@@ -112,7 +129,9 @@ export class Firehose {
         if (result.success) {
           return result.value
         } else {
-          this.opts.onError(new FirehoseValidationError(result.reason, value))
+          const error = new FirehoseValidationError(result.reason, value)
+          this.opts.onError(error)
+          if (this.opts.errorMode === 'halt') throw error
         }
       },
     })
@@ -121,21 +140,49 @@ export class Firehose {
   async start(): Promise<void> {
     try {
       for await (const evt of this.sub) {
+        if (
+          this.opts.errorMode === 'halt' &&
+          com.atproto.sync.subscribeRepos.info.$isTypeOf(evt)
+        ) {
+          throw new Error(`Repository stream requires recovery: ${evt.name}`)
+        }
         if (this.opts.runner) {
           const parsed = didAndSeqForEvt(evt)
           if (!parsed) {
+            if (this.opts.errorMode === 'halt') {
+              throw new Error('Unsupported repository frame requires recovery')
+            }
             continue
           }
-          this.opts.runner.trackEvent(parsed.did, parsed.seq, async () => {
-            const parsed = await this.parseEvt(evt)
-            for (const write of parsed) {
-              try {
-                await this.opts.handleEvent(write)
-              } catch (err) {
-                this.opts.onError(new FirehoseHandlerError(err, write))
-              }
+          if (
+            this.opts.errorMode === 'halt' &&
+            (!Number.isSafeInteger(parsed.seq) || parsed.seq < 0)
+          ) {
+            throw new Error('Invalid repository stream sequence')
+          }
+          if (this.opts.errorMode === 'halt') {
+            const cursor = await this.opts.runner.getCursor()
+            if (cursor !== undefined && parsed.seq <= cursor) {
+              throw new Error('Repository stream sequence did not advance')
             }
-          })
+          }
+          const pending = this.opts.runner.trackEvent(
+            parsed.did,
+            parsed.seq,
+            async () => {
+              const parsed = await this.parseEvt(evt)
+              for (const write of parsed) {
+                try {
+                  await this.opts.handleEvent(write)
+                } catch (err) {
+                  const error = new FirehoseHandlerError(err, write)
+                  this.opts.onError(error)
+                  if (this.opts.errorMode === 'halt') throw error
+                }
+              }
+            },
+          )
+          if (this.opts.errorMode === 'halt') await pending
         } else {
           await this.processEvt(evt)
         }
@@ -143,12 +190,30 @@ export class Firehose {
     } catch (err) {
       if ((err as any)?.name === 'AbortError') {
         this.destoryDefer.resolve()
+        if (this.haltError) throw this.haltError
         return
+      }
+      if (this.opts.errorMode === 'halt') {
+        const error =
+          err instanceof FirehoseValidationError ||
+          err instanceof FirehoseParseError ||
+          err instanceof FirehoseHandlerError
+            ? err
+            : new FirehoseSubscriptionError(err)
+        try {
+          if (error !== err) this.opts.onError(error)
+        } finally {
+          this.abortController.abort()
+          this.destoryDefer.resolve()
+        }
+        throw error
       }
       this.opts.onError(new FirehoseSubscriptionError(err))
       await wait(this.opts.subscriptionReconnectDelay ?? 3000)
       return this.start()
     }
+    this.destoryDefer.resolve()
+    if (this.haltError) throw this.haltError
   }
 
   private async parseEvt(
@@ -159,16 +224,25 @@ export class Firehose {
         if (this.opts.excludeCommit) return []
 
         return this.opts.unauthenticatedCommits
-          ? await parseCommitUnauthenticated(evt, this.matchCollection)
+          ? await parseCommitUnauthenticated(
+              evt,
+              this.matchCollection,
+              this.opts.errorMode === 'halt',
+            )
           : await parseCommitAuthenticated(
               this.opts.idResolver,
               evt,
               this.matchCollection,
+              false,
+              this.opts.errorMode === 'halt',
             )
       } else if (com.atproto.sync.subscribeRepos.account.$isTypeOf(evt)) {
         if (this.opts.excludeAccount) return []
 
         const parsed = parseAccount(evt)
+        if (!parsed && this.opts.errorMode === 'halt') {
+          throw new Error('Unsupported account state requires recovery')
+        }
         return parsed ? [parsed] : []
       } else if (com.atproto.sync.subscribeRepos.identity.$isTypeOf(evt)) {
         if (this.opts.excludeIdentity) return []
@@ -188,7 +262,9 @@ export class Firehose {
         return []
       }
     } catch (err) {
-      this.opts.onError(new FirehoseParseError(err, evt))
+      const error = new FirehoseParseError(err, evt)
+      this.opts.onError(error)
+      if (this.opts.errorMode === 'halt') throw error
       return []
     }
   }
@@ -199,7 +275,9 @@ export class Firehose {
       try {
         await this.opts.handleEvent(write)
       } catch (err) {
-        this.opts.onError(new FirehoseHandlerError(err, write))
+        const error = new FirehoseHandlerError(err, write)
+        this.opts.onError(error)
+        if (this.opts.errorMode === 'halt') throw error
       }
     }
   }
@@ -215,7 +293,9 @@ export const parseCommitAuthenticated = async (
   evt: com.atproto.sync.subscribeRepos.Commit,
   matchCollection?: ((col: string) => boolean) | null,
   forceKeyRefresh = false,
+  strict = false,
 ): Promise<CommitEvt[]> => {
+  if (strict && evt.tooBig) throw new Error('Commit requires repository resync')
   const did = evt.repo
   const ops = maybeFilterOps(evt.ops, matchCollection)
   if (ops.length === 0) {
@@ -239,7 +319,13 @@ export const parseCommitAuthenticated = async (
     })
   } catch (err) {
     if (err instanceof RepoVerificationError && !forceKeyRefresh) {
-      return parseCommitAuthenticated(idResolver, evt, matchCollection, true)
+      return parseCommitAuthenticated(
+        idResolver,
+        evt,
+        matchCollection,
+        true,
+        strict,
+      )
     }
     throw err
   }
@@ -255,17 +341,23 @@ export const parseCommitAuthenticated = async (
       }
     },
   )
+  if (strict && verifiedOps.length !== ops.length) {
+    throw new Error('Commit does not prove every requested operation')
+  }
   return formatCommitOps(evt, verifiedOps, {
     skipCidVerification: true, // already checked via verifyProofs()
+    strict,
   })
 }
 
 export const parseCommitUnauthenticated = async (
   evt: com.atproto.sync.subscribeRepos.Commit,
   matchCollection?: ((col: string) => boolean) | null,
+  strict = false,
 ): Promise<CommitEvt[]> => {
+  if (strict && evt.tooBig) throw new Error('Commit requires repository resync')
   const ops = maybeFilterOps(evt.ops, matchCollection)
-  return formatCommitOps(evt, ops)
+  return formatCommitOps(evt, ops, { skipCidVerification: false, strict })
 }
 
 const maybeFilterOps = (
@@ -282,7 +374,7 @@ const maybeFilterOps = (
 const formatCommitOps = async (
   evt: com.atproto.sync.subscribeRepos.Commit,
   ops: com.atproto.sync.subscribeRepos.RepoOp[],
-  options?: { skipCidVerification: boolean },
+  options?: { skipCidVerification: boolean; strict?: boolean },
 ) => {
   const car = await readCar(evt.blocks, options)
 
@@ -304,9 +396,17 @@ const formatCommitOps = async (
     }
 
     if (op.action === 'create' || op.action === 'update') {
-      if (!op.cid) continue
+      if (!op.cid) {
+        if (options?.strict)
+          throw new Error('Commit operation is missing its CID')
+        continue
+      }
       const recordBytes = car.blocks.get(op.cid)
-      if (!recordBytes) continue
+      if (!recordBytes) {
+        if (options?.strict)
+          throw new Error('Commit operation is missing its record block')
+        continue
+      }
       const record = cborToLexRecord(recordBytes)
       evts.push({
         ...meta,
@@ -321,6 +421,12 @@ const formatCommitOps = async (
         ...meta,
         event: 'delete',
       })
+    } else if (
+      op.action !== 'create' &&
+      op.action !== 'update' &&
+      options?.strict
+    ) {
+      throw new Error('Commit operation has an unsupported action')
     }
   }
 
@@ -380,19 +486,25 @@ const verifyHandle = async (
 export const parseAccount = (
   evt: com.atproto.sync.subscribeRepos.Account,
 ): AccountEvt | undefined => {
-  if (evt.status && !isValidStatus(evt.status)) return
+  if (evt.status !== undefined && !isValidStatus(evt.status)) return
   return {
     event: 'account',
     seq: evt.seq,
     time: evt.time,
     did: evt.did,
     active: evt.active,
-    status: evt.status as AccountStatus | undefined,
+    status: evt.status,
   }
 }
 
+const validStatuses = new Set([
+  'takendown',
+  'suspended',
+  'deleted',
+  'deactivated',
+] as const)
 const isValidStatus = (str: string): str is AccountStatus => {
-  return ['takendown', 'suspended', 'deleted', 'deactivated'].includes(str)
+  return (validStatuses as Set<string>).has(str)
 }
 
 export class FirehoseValidationError extends Error {

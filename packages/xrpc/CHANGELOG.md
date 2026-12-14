@@ -1,5 +1,95 @@
 # @atproto/xrpc
 
+## 0.9.0
+
+### Minor Changes
+
+- [#5593](https://github.com/bluesky-social/atproto/pull/5593) [`7896473`](https://github.com/bluesky-social/atproto/commit/7896473c7c594308ecfd7b40b58c496c3c7c13e6) Thanks [@devinivy](https://github.com/devinivy)! - Breaking (types): `fetchHandler` only accepts a path (`` `/${string}` ``), not an absolute URL. This applies to the `FetchHandler` and `FetchHandlerObject` types (and so `SessionManager` and `Agent#fetchHandler`), and to `CredentialSession#fetchHandler`, `PasswordSession#fetchHandler` and `OAuthSession#fetchHandler`. Credentials added by a session are meant for its service only: use `fetch()` for requests to other origins.
+
+## 0.8.23
+
+### Patch Changes
+
+- Updated dependencies [[`f1a620d`](https://github.com/bluesky-social/atproto/commit/f1a620d0fcffad8ec3c16ed2c5e3367abdcf8ecb)]:
+  - @atproto/lexicon@0.7.24
+
+## 0.8.22
+
+### Patch Changes
+
+- Updated dependencies [[`209184e`](https://github.com/bluesky-social/atproto/commit/209184efa72fe60e6374bed5a8e9ad07bf9e0838), [`209184e`](https://github.com/bluesky-social/atproto/commit/209184efa72fe60e6374bed5a8e9ad07bf9e0838)]:
+  - @atproto/lexicon@0.7.23
+
+## 0.8.21
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @atproto/lexicon@0.7.22
+
+## 0.8.20
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @atproto/lexicon@0.7.21
+
+## 0.8.19
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @atproto/lexicon@0.7.20
+
+## 0.8.18
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @atproto/lexicon@0.7.19
+
+## 0.8.17
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @atproto/lexicon@0.7.18
+
+## 0.8.16
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @atproto/lexicon@0.7.17
+
+## 0.8.15
+
+### Patch Changes
+
+- Updated dependencies [[`e8b89ff`](https://github.com/bluesky-social/atproto/commit/e8b89ff4c211a10519b54bd83eb64950035942c3)]:
+  - @atproto/lexicon@0.7.16
+
+## 0.8.14
+
+### Patch Changes
+
+- Updated dependencies [[`5019f55`](https://github.com/bluesky-social/atproto/commit/5019f5537317ee75ad4527db212bc27c3085fe67)]:
+  - @atproto/lexicon@0.7.15
+
+## 0.8.13
+
+### Patch Changes
+
+- Updated dependencies [[`fe4087e`](https://github.com/bluesky-social/atproto/commit/fe4087ecb7a7cc53c7081c9f97d49121e5251c36)]:
+  - @atproto/lexicon@0.7.14
+
+## 0.8.12
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @atproto/lexicon@0.7.13
+
 ## 0.8.11
 
 ### Patch Changes

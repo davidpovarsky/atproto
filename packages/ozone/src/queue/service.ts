@@ -1,25 +1,34 @@
 import { type Selectable, sql } from 'kysely'
-import type { DatetimeString, DidString, NsidString } from '@atproto/lex'
-import { currentDatetimeString } from '@atproto/lex'
-import { AtUri } from '@atproto/syntax'
+import type { DatetimeString, DidString, NsidString } from '@atproto/lex-schema'
+import { currentDatetimeString, isDidString } from '@atproto/lex-schema'
 import { InvalidRequestError } from '@atproto/xrpc-server'
 import type { Database } from '../db/index.js'
 import { TimeIdKeyset, paginate } from '../db/pagination.js'
 import type { ReportQueue } from '../db/schema/report_queue.js'
 import { jsonb } from '../db/types.js'
-import { com, tools } from '../lexicons/index.js'
+import { tools } from '../lexicons/index.js'
+import type { ModerationEventRow } from '../mod-service/types.js'
+import { reportRowFromEvent } from '../report/create.js'
 import { handleReportUpdate } from '../report/handle-report-update.js'
 import { ReportStatsService } from '../report/stats.js'
 import { viewQueueStats } from '../report/views.js'
 import { PolicyListSettingKey } from '../setting/constants.js'
+import { resolveReportPriorities } from '../setting/report.js'
 import { SettingService } from '../setting/service.js'
+import type { QueueAccess } from './access.js'
 
 type SubjectType = 'account' | 'record' | 'message' | 'conversation'
 
 type ResolvedAssignment = {
   queueId: number
-  queuedAt: DatetimeString | null
-  status: 'queued' | 'open'
+  routingNote?: string
+}
+
+type ReportRoutingResult = {
+  processed: number
+  assigned: number
+  unmatched: number
+  maxId: number
 }
 
 /**
@@ -30,17 +39,30 @@ function resolveAssignment(
   collection: string | null,
   reportType: string,
   queues: Selectable<ReportQueue>[],
-  now: DatetimeString,
-  explicitQueueId?: number,
+  explicitQueueId: number | undefined,
+  reporterTags: readonly string[],
+  accountTags: readonly string[],
 ): ResolvedAssignment {
   if (explicitQueueId !== undefined) {
     const target = queues.find((q) => q.id === explicitQueueId)
-    if (target) return { queueId: target.id, queuedAt: now, status: 'queued' }
-    return { queueId: -1, queuedAt: null, status: 'open' }
+    if (target) return { queueId: target.id }
+    return { queueId: -1 }
   }
-  const matched = findMatchingQueue(queues, subjectType, collection, reportType)
-  if (matched) return { queueId: matched.id, queuedAt: now, status: 'queued' }
-  return { queueId: -1, queuedAt: null, status: 'open' }
+  const matched = findMatchingQueue(
+    queues,
+    subjectType,
+    collection,
+    reportType,
+    reporterTags,
+    accountTags,
+  )
+  if (matched) {
+    return {
+      queueId: matched.id,
+      routingNote: getQueueRoutingNote(matched, reporterTags, accountTags),
+    }
+  }
+  return { queueId: -1 }
 }
 
 /**
@@ -62,10 +84,81 @@ export function parseModTool(
 export type QueueServiceCreator = (db: Database) => QueueService
 
 export class QueueService {
-  constructor(public db: Database) {}
+  constructor(
+    public db: Database,
+    private serviceDid: DidString,
+  ) {}
 
-  static creator() {
-    return (db: Database) => new QueueService(db)
+  static creator(serviceDid: DidString) {
+    return (db: Database) => new QueueService(db, serviceDid)
+  }
+
+  /** Set the initial queue and action links in an appeal creation transaction. */
+  async assignReportFromEvent({
+    event,
+    reportType,
+    queueId,
+    queuedAt,
+    actionEventIds,
+    routingNote,
+  }: {
+    event: ModerationEventRow
+    reportType: string
+    queueId: number
+    queuedAt: DatetimeString | null
+    actionEventIds?: number[] | null
+    routingNote?: string
+  }): Promise<number> {
+    this.db.assertTransaction()
+    const priorities = await resolveReportPriorities(this.db, [reportType])
+    const priority = priorities.get(reportType)
+    const report = await this.db.db
+      .updateTable('report')
+      .set({
+        queueId,
+        queuedAt,
+        status: queueId > 0 ? 'queued' : 'open',
+        actionEventIds: actionEventIds == null ? null : jsonb(actionEventIds),
+        priorityLevel: priority?.level ?? null,
+        priorityScore: priority?.score ?? null,
+        priorityTargetMinutes: priority?.targetResolutionMinutes ?? null,
+      })
+      .where('eventId', '=', event.id)
+      .returning('id')
+      .executeTakeFirstOrThrow()
+    if (routingNote) {
+      await this.insertRoutingNotes(
+        [{ reportId: report.id, internalNote: routingNote }],
+        event.createdAt,
+      )
+    }
+    return report.id
+  }
+
+  /**
+   * Insert internal routing notes for reports.
+   */
+  private async insertRoutingNotes(
+    notes: { reportId: number; internalNote: string }[],
+    createdAt: DatetimeString,
+  ): Promise<void> {
+    this.db.assertTransaction()
+    if (!notes.length) return
+    await this.db.db
+      .insertInto('report_activity')
+      .values(
+        notes.map((note) => ({
+          ...note,
+          activityType: 'noteActivity',
+          previousStatus: null,
+          publicNote: null,
+          meta: null,
+          isAutomated: true,
+          createdBy: this.serviceDid,
+          createdAt,
+        })),
+      )
+      .execute()
   }
 
   async assertRecommendedPolicies(
@@ -96,12 +189,18 @@ export class QueueService {
     subjectTypes,
     collection,
     reportTypes,
+    reporterTags = [],
+    accountTags = [],
+    recommendedLabels = [],
     excludeId,
   }: {
     name: string
     subjectTypes: string[]
     collection?: NsidString | null
     reportTypes: string[]
+    reporterTags?: string[] | null
+    accountTags?: string[] | null
+    recommendedLabels?: string[]
     excludeId?: number
   }): Promise<void> {
     // It's not ideal to load all rows and perform in memory checks in case we end up with a LOT of queues
@@ -125,14 +224,42 @@ export class QueueService {
         )
       }
 
-      const subjectTypesOverlap = subjectTypes.some((st) =>
-        existing.subjectTypes.includes(st),
+      const conflictingLabels = recommendedLabels.filter((label) =>
+        existing.recommendedLabels.includes(label),
       )
-      const collectionMatch = (collection ?? null) === existing.collection
+      if (conflictingLabels.length) {
+        throw new InvalidRequestError(
+          `Recommended labels already belong to queue ${existing.name}: ${conflictingLabels.join(', ')}`,
+          'ConflictingQueue',
+        )
+      }
+
+      // @NOTE Distinct tag roles may overlap; queue IDs determine routing order.
+      if (
+        !!reporterTags?.length !== !!existing.reporterTags?.length ||
+        (!reporterTags?.length &&
+          !!accountTags?.length !== !!existing.accountTags?.length)
+      ) {
+        continue
+      }
+
+      const tagged = !!(reporterTags?.length || accountTags?.length)
+      const subjectTypesOverlap = subjectTypes.some(
+        (st) =>
+          existing.subjectTypes.includes(st) &&
+          (!tagged ||
+            st !== 'record' ||
+            collection == null ||
+            existing.collection === null ||
+            collection === existing.collection),
+      )
+      const collectionMatch =
+        tagged || (collection ?? null) === existing.collection
       const reportTypesOverlap = reportTypes.some((rt) =>
         existing.reportTypes.includes(rt),
       )
 
+      // @NOTE Different tag criteria can still match the same accounts.
       if (subjectTypesOverlap && collectionMatch && reportTypesOverlap) {
         throw new InvalidRequestError(
           `Queue configuration conflicts with existing queue: ${existing.name}`,
@@ -147,17 +274,25 @@ export class QueueService {
     subjectTypes,
     collection,
     reportTypes,
+    reporterTags = [],
+    accountTags = [],
     description,
     recommendedPolicies,
+    recommendedLabels = [],
     createdBy,
+    strictAccess = false,
   }: {
     name: string
     subjectTypes: string[]
     collection?: NsidString | null
     reportTypes: string[]
+    reporterTags?: string[]
+    accountTags?: string[]
     description?: string | null
     recommendedPolicies: string[]
+    recommendedLabels?: string[]
     createdBy: DidString | 'admin_token'
+    strictAccess?: boolean
   }): Promise<Selectable<ReportQueue>> {
     const now = currentDatetimeString()
     return await this.db.db
@@ -167,10 +302,14 @@ export class QueueService {
         subjectTypes: jsonb(subjectTypes),
         collection: collection ?? null,
         reportTypes: jsonb(reportTypes),
+        reporterTags: jsonb(reporterTags),
+        accountTags: jsonb(accountTags),
         description: description ?? null,
         recommendedPolicies: jsonb(recommendedPolicies),
+        recommendedLabels: jsonb(recommendedLabels),
         createdBy,
         enabled: true,
+        strictAccess,
         createdAt: now,
         updatedAt: now,
       })
@@ -178,13 +317,32 @@ export class QueueService {
       .executeTakeFirstOrThrow()
   }
 
-  async getById(id: number): Promise<Selectable<ReportQueue> | undefined> {
+  async getById(
+    id: number,
+    lock = false,
+  ): Promise<Selectable<ReportQueue> | undefined> {
+    if (lock) this.db.assertTransaction()
     return await this.db.db
       .selectFrom('report_queue')
       .selectAll()
       .where('id', '=', id)
       .where('deletedAt', 'is', null)
+      .$if(lock, (qb) => qb.forUpdate())
       .executeTakeFirst()
+  }
+
+  async getByRecommendedLabel(
+    label: string,
+  ): Promise<Selectable<ReportQueue> | undefined> {
+    const matches = await this.db.db
+      .selectFrom('report_queue')
+      .selectAll()
+      .where('enabled', '=', true)
+      .where('deletedAt', 'is', null)
+      .where(sql<boolean>`"recommendedLabels" @> ${jsonb([label])}`)
+      .limit(2)
+      .execute()
+    return matches.length === 1 ? matches[0] : undefined
   }
 
   async getViewsByIds(
@@ -204,8 +362,10 @@ export class QueueService {
     updates: {
       name?: string
       enabled?: boolean
+      strictAccess?: boolean
       description?: string
       recommendedPolicies?: string[]
+      recommendedLabels?: string[]
     },
   ): Promise<Selectable<ReportQueue>> {
     const now = currentDatetimeString()
@@ -217,6 +377,10 @@ export class QueueService {
           updates.recommendedPolicies === undefined
             ? undefined
             : jsonb(updates.recommendedPolicies),
+        recommendedLabels:
+          updates.recommendedLabels === undefined
+            ? undefined
+            : jsonb(updates.recommendedLabels),
         updatedAt: now,
       })
       .where('id', '=', id)
@@ -258,8 +422,10 @@ export class QueueService {
     subjectType,
     collection,
     reportTypes,
+    access,
   }: {
     limit: number
+    access?: QueueAccess
     cursor?: string
     enabled?: boolean
     subjectType?: string
@@ -271,6 +437,8 @@ export class QueueService {
       .selectFrom('report_queue')
       .selectAll()
       .where('deletedAt', 'is', null)
+
+    if (access) qb = qb.where(access.filter('report_queue.id'))
 
     if (enabled !== undefined) {
       qb = qb.where('enabled', '=', enabled)
@@ -315,13 +483,17 @@ export class QueueService {
       subjectTypes: queue.subjectTypes,
       collection: (queue.collection ?? undefined) as NsidString | undefined,
       reportTypes: queue.reportTypes,
+      reporterTags: queue.reporterTags ?? [],
+      accountTags: queue.accountTags ?? [],
       description: queue.description ?? undefined,
       recommendedPolicies: queue.recommendedPolicies,
+      recommendedLabels: queue.recommendedLabels,
       // @ts-expect-error - createdBy can be 'admin_token', which is not a valid value (per lexicon definition)
       createdBy: queue.createdBy,
       createdAt: queue.createdAt,
       updatedAt: queue.updatedAt,
       enabled: queue.enabled,
+      strictAccess: queue.strictAccess,
       deletedAt: (queue.deletedAt as DatetimeString | null) ?? undefined,
       stats: {
         pendingCount: 0,
@@ -347,26 +519,60 @@ export class QueueService {
     })
   }
 
-  /**
-   * Re-route a range of existing reports against the current queue config.
-   * Used by the manual `tools.ozone.queue.routeReports` endpoint to pick up
-   * reports after queues are created or modified. New reports are inserted
-   * by the daemon via `insertReportsFromEvents`, not here.
-   */
+  /** Load account-level tags once for routing, skipping unused tag criteria. */
+  async loadAccountTags(
+    queues: Selectable<ReportQueue>[],
+    dids: string[],
+  ): Promise<Map<string, string[]>> {
+    const usesTags = queues.some(
+      (queue) =>
+        hasTagCriteria(queue) &&
+        queue.subjectTypes.length > 0 &&
+        queue.reportTypes.length > 0,
+    )
+    if (!usesTags) return new Map()
+
+    const accountDids = [...new Set(dids.filter(isDidString))]
+    if (!accountDids.length) return new Map()
+
+    const accounts = await this.db.db
+      .selectFrom('moderation_subject_status')
+      .select(['did', 'tags'])
+      .where('did', 'in', accountDids)
+      .where('recordPath', '=', '')
+      .where('convoId', '=', '')
+      .execute()
+    return new Map(accounts.map((account) => [account.did, account.tags ?? []]))
+  }
+
+  /** Re-route active, unassigned reports in an explicit ID range. */
   async assignReportBatch(
     params: { start: number; end: number; limit: number },
     opts?: { includeUnmatched?: boolean; serviceDid?: DidString },
-  ): Promise<{
-    processed: number
-    assigned: number
-    unmatched: number
-    maxId: number
-  }> {
-    const { queues } = await this.list({ limit: 1000, enabled: true })
+  ): Promise<ReportRoutingResult> {
+    return this.db.transaction((txn) =>
+      new QueueService(txn, this.serviceDid).assignReports(params, opts),
+    )
+  }
 
-    if (!queues.length) {
-      return { processed: 0, assigned: 0, unmatched: 0, maxId: 0 }
-    }
+  /** Route pending reports, including reports closed before initial routing. */
+  async assignUnroutedReports(limit: number): Promise<ReportRoutingResult> {
+    return this.assignReports({ limit }, { includeClosed: true })
+  }
+
+  /**
+   * Assign reports to queues based on routing rules and priorities.
+   */
+  private async assignReports(
+    params: { start?: number; end?: number; limit: number },
+    opts?: {
+      includeUnmatched?: boolean
+      includeClosed?: boolean
+      serviceDid?: DidString
+    },
+  ): Promise<ReportRoutingResult> {
+    this.db.assertTransaction()
+    const { queues } = await this.list({ limit: 1000, enabled: true })
 
     let query = this.db.db
       .selectFrom('report as r')
@@ -375,16 +581,24 @@ export class QueueService {
         'r.id',
         'r.status',
         'r.reportType',
+        'r.did',
+        'r.reporterDid',
         'r.recordPath',
         'r.subjectMessageId',
         'r.subjectConvoId',
         'me.modTool',
+        'me.createdBy as eventReporterDid',
       ])
-      .where('r.status', '!=', 'closed')
-      .where('r.id', '>=', params.start)
-      .where('r.id', '<=', params.end)
       .orderBy('r.id', 'asc')
       .limit(params.limit)
+      .forUpdate('r')
+
+    if (opts?.includeClosed !== true) {
+      query = query.where('r.status', '!=', 'closed')
+    }
+    if (params.start !== undefined)
+      query = query.where('r.id', '>=', params.start)
+    if (params.end !== undefined) query = query.where('r.id', '<=', params.end)
 
     if (opts?.includeUnmatched) {
       query = query.where((eb) =>
@@ -400,6 +614,29 @@ export class QueueService {
       return { processed: 0, assigned: 0, unmatched: 0, maxId: 0 }
     }
 
+    const accountTags = await this.loadAccountTags(
+      queues,
+      reports.flatMap((report) => [
+        report.did,
+        report.reporterDid ?? report.eventReporterDid,
+      ]),
+    )
+    const priorities = await resolveReportPriorities(
+      this.db,
+      reports.map((report) => report.reportType),
+    )
+    const prioritiesByType = jsonb(Object.fromEntries(priorities))
+    const priorityUpdates = {
+      priorityLevel: sql<
+        string | null
+      >`${prioritiesByType} -> "reportType" ->> 'level'`,
+      priorityScore: sql<
+        number | null
+      >`(${prioritiesByType} -> "reportType" ->> 'score')::integer`,
+      priorityTargetMinutes: sql<
+        number | null
+      >`(${prioritiesByType} -> "reportType" ->> 'targetResolutionMinutes')::integer`,
+    }
     const now = currentDatetimeString()
 
     // Resolve each report's destination in memory — no DB calls in this loop
@@ -408,6 +645,7 @@ export class QueueService {
       queueId: number
       nextStatus: string | null
       activity: { activityType: string; previousStatus: string } | null
+      routingNote?: string
     }
 
     const matchedByQueue = new Map<number, MatchedEntry[]>()
@@ -430,19 +668,22 @@ export class QueueService {
 
       const tool = parseModTool(report.modTool)
 
+      const reporterTags =
+        accountTags.get(report.reporterDid ?? report.eventReporterDid) ?? []
+      const subjectTags = accountTags.get(report.did) ?? []
+
       const assignment = resolveAssignment(
         subjectType,
         collection,
         report.reportType,
         queues,
-        now,
         tool.queueId,
+        reporterTags,
+        subjectTags,
       )
 
       if (assignment.queueId !== -1) {
-        // Existing-row UPDATE path uses handleReportUpdate so that already
-        // escalated/closed/etc. reports keep their status — only open → queued
-        // transitions emit a status change and an activity row.
+        // @NOTE Queue assignment must preserve closure and active review state.
         const result = handleReportUpdate(report.status, { type: 'queue' })
         const group = matchedByQueue.get(assignment.queueId) ?? []
         group.push({
@@ -450,6 +691,7 @@ export class QueueService {
           queueId: assignment.queueId,
           nextStatus: result.nextStatus,
           activity: result.activity,
+          routingNote: assignment.routingNote,
         })
         matchedByQueue.set(assignment.queueId, group)
       } else {
@@ -473,14 +715,20 @@ export class QueueService {
       if (withTransition.length) {
         await this.db.db
           .updateTable('report')
-          .set({ queueId, queuedAt: now, status: 'queued', updatedAt: now })
+          .set({
+            ...priorityUpdates,
+            queueId,
+            queuedAt: now,
+            status: 'queued',
+            updatedAt: now,
+          })
           .where('id', 'in', withTransition)
           .execute()
       }
       if (withoutTransition.length) {
         await this.db.db
           .updateTable('report')
-          .set({ queueId, queuedAt: now, updatedAt: now })
+          .set({ ...priorityUpdates, queueId, queuedAt: now, updatedAt: now })
           .where('id', 'in', withoutTransition)
           .execute()
       }
@@ -490,7 +738,12 @@ export class QueueService {
     if (unmatchedIds.length) {
       await this.db.db
         .updateTable('report')
-        .set({ queueId: -1, queuedAt: null, updatedAt: now })
+        .set({
+          ...priorityUpdates,
+          queueId: -1,
+          queuedAt: null,
+          updatedAt: now,
+        })
         .where('id', 'in', unmatchedIds)
         .execute()
     }
@@ -520,6 +773,18 @@ export class QueueService {
       }
     }
 
+    // Bulk INSERT routing notes for reports that have them
+    await this.insertRoutingNotes(
+      [...matchedByQueue.values()]
+        .flat()
+        .flatMap((report) =>
+          report.routingNote
+            ? [{ reportId: report.id, internalNote: report.routingNote }]
+            : [],
+        ),
+      now,
+    )
+
     const assigned = [...matchedByQueue.values()].reduce(
       (sum, g) => sum + g.length,
       0,
@@ -533,31 +798,22 @@ export class QueueService {
     }
   }
 
-  /**
-   * Read newly-created modEventReport rows from `moderation_event` and
-   * insert corresponding `report` rows with `queueId` already resolved.
-   * Used by the queue-router daemon. Idempotent via `ON CONFLICT (eventId)
-   * DO NOTHING` — safe to re-run on the same range.
-   *
-   * Even when no queues are configured, report rows are still inserted with
-   * `queueId = -1` so the invariant "every modEventReport has a `report` row"
-   * holds.
-   */
+  /** Insert pending reports for events from writers that do not create report rows. */
   async insertReportsFromEvents(params: {
     cursor: number | null
     limit: number
   }): Promise<{
     processed: number
-    assigned: number
-    unmatched: number
+    inserted: number
     maxEventId: number
   }> {
-    const { queues } = await this.list({ limit: 1000, enabled: true })
+    this.db.assertTransaction()
 
     let query = this.db.db
       .selectFrom('moderation_event')
       .select([
         'id',
+        'createdBy',
         'subjectDid',
         'subjectUri',
         'subjectMessageId',
@@ -577,116 +833,110 @@ export class QueueService {
     const events = await query.execute()
 
     if (!events.length) {
-      return { processed: 0, assigned: 0, unmatched: 0, maxEventId: 0 }
+      return { processed: 0, inserted: 0, maxEventId: 0 }
     }
 
-    const now = currentDatetimeString()
-    let maxEventId = 0
-    let assigned = 0
-    let unmatched = 0
+    const rows = events.map(reportRowFromEvent)
 
-    const rows = events.map((event) => {
-      const subjectType: SubjectType = event.subjectMessageId
-        ? 'message'
-        : event.subjectConvoId
-          ? 'conversation'
-          : event.subjectUri
-            ? 'record'
-            : 'account'
-
-      let collection: string | null = null
-      let recordPath = ''
-      if (event.subjectUri) {
-        const uri = new AtUri(event.subjectUri)
-        collection = uri.collection
-        recordPath = `${uri.collection}/${uri.rkey}`
-      }
-
-      const reportType =
-        (event.meta?.reportType as string | undefined) ??
-        com.atproto.moderation.defs.ReasonOther
-
-      const tool = parseModTool(event.modTool)
-
-      const assignment = resolveAssignment(
-        subjectType,
-        collection,
-        reportType,
-        queues,
-        now,
-        tool.queueId,
-      )
-
-      if (assignment.queueId === -1) unmatched++
-      else assigned++
-      if (event.id > maxEventId) maxEventId = event.id
-
-      const isMuted =
-        !!event.meta?.isReporterMuted || !!event.meta?.isSubjectMuted
-
-      return {
-        eventId: event.id,
-        queueId: assignment.queueId,
-        queuedAt: assignment.queuedAt,
-        actionEventIds: null,
-        actionNote: null,
-        isMuted,
-        isAutomated: tool.isAutomated,
-        status: assignment.status,
-        reportType,
-        did: event.subjectDid,
-        recordPath,
-        subjectMessageId: event.subjectMessageId,
-        subjectConvoId: event.subjectConvoId,
-        createdAt: now,
-        updatedAt: now,
-      }
-    })
-
-    // ON CONFLICT (eventId) DO NOTHING covers any race where a report row
-    // already exists for the event (e.g. transitional code paths or retries
-    // after a crash mid-batch).
-    await this.db.db
+    const inserted = await this.db.db
       .insertInto('report')
       .values(rows)
       .onConflict((oc) => oc.column('eventId').doNothing())
+      .returning(['id', 'eventId'])
       .execute()
 
-    // Activity rows are intentionally not emitted: a freshly-inserted report
-    // has no prior state to "transition" from. Activity rows record state
-    // changes, and being born already-queued is not a state change. This
-    // matches `handleReportUpdate`'s design where activity is only emitted
-    // on real transitions.
+    // @NOTE Replays may repair the reporter without changing report lifecycle state.
+    if (inserted.length < rows.length) {
+      await this.db.db
+        .updateTable('report')
+        .from('moderation_event as event')
+        .set((eb) => ({ reporterDid: eb.ref('event.createdBy') }))
+        .whereRef('report.eventId', '=', 'event.id')
+        .where(
+          'report.eventId',
+          'in',
+          events.map((event) => event.id),
+        )
+        .where('report.reporterDid', 'is', null)
+        .execute()
+    }
 
     return {
       processed: events.length,
-      assigned,
-      unmatched,
-      maxEventId,
+      inserted: inserted.length,
+      maxEventId: events[events.length - 1].id,
     }
   }
 }
 
+/** Whether a queue requires tags on the reporter or reported account. */
+export function hasTagCriteria(queue: Selectable<ReportQueue>): boolean {
+  return !!(queue.reporterTags?.length || queue.accountTags?.length)
+}
+
+/** Get a routing note for a report. Currently used for tagging-based routing. */
+export function getQueueRoutingNote(
+  queue: Selectable<ReportQueue>,
+  reporterTags: readonly string[],
+  accountTags: readonly string[],
+): string | undefined {
+  const matches = [
+    ['reporterTags', queue.reporterTags ?? [], reporterTags],
+    ['accountTags', queue.accountTags ?? [], accountTags],
+  ] as const
+  const criteria = matches.flatMap(([field, required, actual]) => {
+    const matched = required.filter((tag) => actual.includes(tag))
+    return matched.length ? [`${field}: ${JSON.stringify(matched)}`] : []
+  })
+  if (!criteria.length) return undefined
+  return `Automatically routed to queue ${JSON.stringify(queue.name)} (ID ${queue.id}). Matched ${criteria.join('; ')}.`
+}
+
+/** Prefer matching queues with tag criteria, then the lowest queue ID. */
 export function findMatchingQueue(
   queues: Selectable<ReportQueue>[],
   subjectType: string,
   collection: string | null,
   reportType: string | undefined,
+  reporterTags: readonly string[] = [],
+  accountTags: readonly string[] = [],
 ): Selectable<ReportQueue> | null {
-  if (!reportType) return null
+  let matched: Selectable<ReportQueue> | null = null
 
   for (const queue of queues) {
+    if (!queue.enabled || queue.deletedAt !== null) continue
+
     const subjectTypeMatch = queue.subjectTypes.includes(subjectType)
     const collectionMatch =
       subjectType === 'record' && queue.collection !== null
         ? (collection ?? null) === queue.collection
         : true
-    const reportTypeMatch = queue.reportTypes.includes(reportType)
+    const reportTypeMatch =
+      reportType !== undefined && queue.reportTypes.includes(reportType)
+    const queueReporterTags = queue.reporterTags ?? []
+    const queueAccountTags = queue.accountTags ?? []
+    const reporterTagsMatch =
+      queueReporterTags.length === 0 ||
+      queueReporterTags.some((tag) => reporterTags.includes(tag))
+    const accountTagsMatch =
+      queueAccountTags.length === 0 ||
+      queueAccountTags.some((tag) => accountTags.includes(tag))
+    const tagged = hasTagCriteria(queue)
+    const matchedTagged = matched !== null && hasTagCriteria(matched)
 
-    if (subjectTypeMatch && collectionMatch && reportTypeMatch) {
-      return queue
+    if (
+      subjectTypeMatch &&
+      collectionMatch &&
+      reportTypeMatch &&
+      reporterTagsMatch &&
+      accountTagsMatch &&
+      (matched === null ||
+        (tagged && !matchedTagged) ||
+        (tagged === matchedTagged && queue.id < matched.id))
+    ) {
+      matched = queue
     }
   }
 
-  return null
+  return matched
 }

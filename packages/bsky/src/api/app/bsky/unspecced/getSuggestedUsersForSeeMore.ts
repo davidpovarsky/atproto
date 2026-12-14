@@ -1,6 +1,7 @@
 import { dedupeStrs, mapDefined, noUndefinedVals } from '@atproto/common'
-import { type Client, type DidString, isDidString } from '@atproto/lex'
-import { MethodNotImplementedError, type Server } from '@atproto/xrpc-server'
+import type { Client } from '@atproto/lex-client'
+import { type DidString, isDidString } from '@atproto/lex-schema'
+import type { Server } from '@atproto/xrpc-server'
 import type { AppContext } from '../../../../context.js'
 import type { DataPlaneClient } from '../../../../data-plane/index.js'
 import {
@@ -26,11 +27,12 @@ export default function (server: Server, ctx: AppContext) {
     presentation,
   )
   server.add(app.bsky.unspecced.getSuggestedUsersForSeeMore, {
-    auth: ctx.authVerifier.standardOptional,
+    auth: ctx.authVerifier.standardReadOptional(),
     handler: async ({ auth, params, req, signal }) => {
       const viewer = auth.credentials.iss
       const labelers = ctx.reqLabelers(req)
       const hydrateCtx = await ctx.hydrator.createContext({
+        xrpcEndpoint: app.bsky.unspecced.getSuggestedUsersForSeeMore.$lxm,
         labelers,
         viewer,
         features: ctx.featureGatesClient.scope(
@@ -119,7 +121,36 @@ const skeletonFromGetSuggestedUsersForSeeMoreSkeleton = async (
   )
 }
 
+const skeletonFromIris = async (
+  input: SkeletonFnInput<Context, Params>,
+): Promise<SkeletonState> => {
+  const { params, ctx } = input
+
+  if (!ctx.irisClient) {
+    return localSkeleton(input)
+  }
+
+  return ctx.irisClient.call(
+    app.bsky.unspecced.getSuggestedUsersForSeeMoreSkeleton,
+    {
+      limit: params.limit,
+      category: params.category,
+      viewer: params.hydrateCtx.viewer ?? undefined,
+    },
+    {
+      headers: params.headers,
+      signal: params.signal,
+    },
+  )
+}
+
 const skeleton = async (input: SkeletonFnInput<Context, Params>) => {
+  const useIris = input.params.hydrateCtx.features.checkGate(
+    input.params.hydrateCtx.features.Gate.SuggestedUsersIrisEnable,
+  )
+  if (useIris) {
+    return skeletonFromIris(input)
+  }
   const useSeeMore = input.params.hydrateCtx.features.checkGate(
     input.params.hydrateCtx.features.Gate.SuggestedUsersForSeeMoreEnable,
   )
@@ -182,6 +213,7 @@ type Context = {
   views: Views
   suggestionsClient: Client | undefined
   dataplane: DataPlaneClient
+  irisClient: Client | undefined
 }
 
 type Params = app.bsky.unspecced.getSuggestedUsersForSeeMore.$Params & {

@@ -1,30 +1,44 @@
 {
   "extends": ["../../tsconfig/node.tsconfig.json"],
-  "include": ["./index.ts", "./chat.ts", "./image-compat.ts"],
+  "include": [
+    "./index.ts",
+    "./runtime.ts",
+    "./chat-auth.ts",
+    "./chat-embeds.ts",
+    "./reports.ts",
+    "./push.ts",
+    "./chat.ts",
+    "./image-compat.ts",
+    "./inbox.ts",
+  ],
   "references": [
     {
-      "path": "../../packages/bsky/tsconfig.build.json"
+      "path": "../../packages/api/tsconfig.build.json",
     },
     {
-      "path": "../../packages/bsync/tsconfig.build.json"
+      "path": "../../packages/bsky/tsconfig.build.json",
     },
     {
-      "path": "../../packages/common/tsconfig.build.json"
+      "path": "../../packages/bsync/tsconfig.build.json",
     },
     {
-      "path": "../../packages/crypto/tsconfig.build.json"
+      "path": "../../packages/common/tsconfig.build.json",
     },
     {
-      "path": "../../packages/syntax/tsconfig.build.json"
+      "path": "../../packages/crypto/tsconfig.build.json",
     },
     {
-      "path": "../../packages/xrpc-server/tsconfig.build.json"
-    }
+      "path": "../../packages/syntax/tsconfig.build.json",
+    },
+    {
+      "path": "../../packages/xrpc-server/tsconfig.build.json",
+    },
   ],
   "compilerOptions": {
+    "lib": ["es2024", "ESNext.Disposable"],
     "rootDir": ".",
     "outDir": "./dist",
     "rewriteRelativeImportExtensions": true,
-    "erasableSyntaxOnly": true
-  }
+    "erasableSyntaxOnly": true,
+  },
 }

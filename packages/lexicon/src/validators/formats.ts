@@ -1,8 +1,8 @@
-import { CID } from 'multiformats/cid'
 import {
   isAtIdentifierString,
   isAtUriString,
   isDatetimeStringLenient,
+  isSpaceRefString,
   isValidDid,
   isValidHandle,
   isValidLanguage,
@@ -12,6 +12,7 @@ import {
   isValidUri,
 } from '@atproto/syntax'
 import { ValidationError, type ValidationResult } from '../types.js'
+import { parseCidString } from '../util.js'
 
 export const datetime = createValidator(
   isDatetimeStringLenient,
@@ -35,6 +36,10 @@ export const tid = createValidator(isValidTid, 'must be a valid TID')
 export const recordKey = createValidator(
   isValidRecordKey,
   'must be a valid Record Key',
+)
+export const spaceRef = createValidator(
+  isSpaceRefString,
+  'must be a valid space ref',
 )
 
 // Internal helpers
@@ -64,7 +69,7 @@ function createValidator(
 
 function isCidString(v: string): v is string {
   try {
-    CID.parse(v)
+    parseCidString(v)
     return true
   } catch {
     return false

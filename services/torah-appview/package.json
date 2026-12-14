@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "dependencies": {
+    "@atproto/api": "workspace:^",
     "@atproto/bsky": "workspace:^",
     "@atproto/bsync": "workspace:^",
     "@atproto/common": "workspace:^",
@@ -15,12 +16,25 @@
     "@types/express": "^4.17.13",
     "@types/pg": "^8.15.5",
     "pg": "^8.10.0",
-    "vitest": "^4.1.10"
+    "vitest": "^5.1.1"
   },
   "scripts": {
     "build": "tsc --build tsconfig.build.json",
     "test": "vitest run",
     "test:unit": "vitest run chat.security.test.ts",
     "verify:types": "tsc --build tsconfig.json"
-  }
+  },
+  "files": [
+    "./dist",
+    "./index.ts",
+    "./runtime.ts",
+    "./chat-auth.ts",
+    "./chat-embeds.ts",
+    "./reports.ts",
+    "./push.ts",
+    "./chat.ts",
+    "./image-compat.ts",
+    "./inbox.ts",
+    "./README.md"
+  ]
 }

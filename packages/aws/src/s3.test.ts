@@ -1,11 +1,14 @@
+import { once } from 'node:events'
 import http from 'node:http'
 import type { AddressInfo, Socket } from 'node:net'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { CID } from 'multiformats/cid'
-import { afterEach, assert, beforeEach, describe, expect, it, vi } from 'vitest'
+import { S3 } from '@aws-sdk/client-s3'
+import { assert, describe, expect, test, vi } from 'vitest'
+import { parseCid } from '@atproto/lex-data'
+import { BlobNotFoundError } from '@atproto/repo'
 import { S3BlobStore } from './s3.js'
 
-const testCid = CID.parse(
+const testCid = parseCid(
   'bafyreidfayvfuwqa7qlnopdjiqrxzs6blmoeu4rujcjtnci5beludirz2a',
 )
 
@@ -19,8 +22,9 @@ type RequestHandler = (
  * {@link FakeS3Server.handler} via `vi.spyOn(server, 'handler')` to control how
  * each incoming request is handled.
  */
-class FakeS3Server {
+class FakeS3Server implements AsyncDisposable {
   server: http.Server
+  connectionCount = 0
   private sockets = new Set<Socket>()
 
   constructor() {
@@ -28,6 +32,7 @@ class FakeS3Server {
       this.handler(req, res)
     })
     this.server.on('connection', (socket) => {
+      this.connectionCount++
       this.sockets.add(socket)
       socket.on('close', () => this.sockets.delete(socket))
     })
@@ -38,19 +43,42 @@ class FakeS3Server {
     res.writeHead(501).end()
   }
 
-  async listen(): Promise<string> {
-    await new Promise<void>((resolve) =>
-      this.server.listen(0, '127.0.0.1', resolve),
-    )
+  async listen(): Promise<void> {
+    this.server.listen(0, '127.0.0.1')
+    await once(this.server, 'listening')
+  }
+
+  get endpoint(): string {
     const { port } = this.server.address() as AddressInfo
     return `http://127.0.0.1:${port}`
   }
 
+  /** Number of currently-open connections (keep-alive sockets included). */
+  get openConnections(): number {
+    return this.sockets.size
+  }
+
   async close(): Promise<void> {
     for (const socket of this.sockets) socket.destroy()
-    await new Promise<void>((resolve, reject) =>
-      this.server.close((err) => (err ? reject(err) : resolve())),
-    )
+    await this.server[Symbol.asyncDispose]()
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.close()
+  }
+}
+
+/** Polls `predicate` until it holds, or throws once `timeoutMs` elapses. */
+const waitFor = async (
+  predicate: () => boolean,
+  timeoutMs = 5_000,
+): Promise<void> => {
+  const start = Date.now()
+  while (!predicate()) {
+    if (Date.now() - start > timeoutMs) {
+      throw new Error('Timed out waiting for condition')
+    }
+    await sleep(10)
   }
 }
 
@@ -68,35 +96,230 @@ const okHandler: RequestHandler = (req, res) => {
   })
 }
 
+type StoreOptions = {
+  uploadTimeoutMs?: number
+  requestTimeoutMs?: number
+  maxAttempts?: number
+  presignedDownloads?: boolean
+}
+
+const it = test
+  .extend('server', async ({}, { onCleanup }) => {
+    await using stack = new AsyncDisposableStack()
+    const server = stack.use(new FakeS3Server())
+    await server.listen()
+    const cleanup = stack.move()
+    onCleanup(() => cleanup.disposeAsync())
+    return server
+  })
+  .extend('createConfig', ({ server }) => (cfg: StoreOptions) => ({
+    bucket: 'test-bucket',
+    region: 'us-east-1',
+    endpoint: server.endpoint,
+    forcePathStyle: true,
+    credentials: { accessKeyId: 'key', secretAccessKey: 'secret' },
+    ...cfg,
+  }))
+  .extend('createBlobStore', ({ createConfig }) => (cfg: StoreOptions) => {
+    return new S3BlobStore('did:example:alice', createConfig(cfg))
+  })
+
 describe(S3BlobStore, () => {
-  let server: FakeS3Server
-  let endpoint: string
+  describe('presigned downloads', () => {
+    it.for([
+      {
+        name: 'AWS S3',
+        region: 'us-east-1',
+        endpoint: undefined,
+        forcePathStyle: false,
+        host: 'test-bucket.s3.us-east-1.amazonaws.com',
+        prefix: '',
+      },
+      {
+        name: 'Cloudflare R2',
+        region: 'auto',
+        endpoint: 'https://account.r2.cloudflarestorage.com',
+        forcePathStyle: false,
+        host: 'test-bucket.account.r2.cloudflarestorage.com',
+        prefix: '',
+      },
+      {
+        name: 'S3-compatible path-style endpoint',
+        region: 'auto',
+        endpoint: 'https://objects.example.com',
+        forcePathStyle: true,
+        host: 'objects.example.com',
+        prefix: '/test-bucket',
+      },
+    ])(
+      '$name',
+      async (
+        { region, endpoint, forcePathStyle, host, prefix },
+        { server, createConfig },
+      ) => {
+        using head = vi
+          .spyOn(S3.prototype, 'headObject')
+          .mockImplementation(async () => ({
+            $metadata: { httpStatusCode: 200 },
+          }))
+        await using store = new S3BlobStore('did:example:alice', {
+          ...createConfig({ presignedDownloads: true }),
+          region,
+          endpoint,
+          forcePathStyle,
+          credentials: {
+            accessKeyId: 'key',
+            secretAccessKey: 'secret',
+            sessionToken: 'session-token',
+          },
+        })
+        const location = await store.getDownloadUrl(testCid, 'image/jpeg')
+        assert(location)
+        const url = new URL(location)
+        expect(url.host).toBe(host)
+        expect(decodeURIComponent(url.pathname)).toBe(
+          `${prefix}/blocks/did:example:alice/${testCid}`,
+        )
+        expect(url.searchParams.get('X-Amz-Algorithm')).toBe('AWS4-HMAC-SHA256')
+        expect(url.searchParams.get('X-Amz-Credential')).toContain(
+          `/${region}/s3/aws4_request`,
+        )
+        expect(url.searchParams.get('X-Amz-Security-Token')).toBe(
+          'session-token',
+        )
+        expect(url.searchParams.get('X-Amz-Signature')).toMatch(
+          /^[a-f0-9]{64}$/,
+        )
+        expect(url.searchParams.get('X-Amz-Expires')).toBe('60')
+        expect(url.searchParams.get('X-Amz-SignedHeaders')).toBe('host')
+        expect(url.searchParams.get('response-content-type')).toBe('image/jpeg')
+        expect(url.searchParams.get('response-content-disposition')).toBe(
+          `attachment; filename="${testCid}"`,
+        )
+        expect(url.searchParams.get('response-cache-control')).toBe('private')
+        expect(
+          [...url.searchParams.keys()].filter((key) =>
+            key.toLowerCase().startsWith('x-amz-checksum-'),
+          ),
+        ).toEqual([])
+        expect(head).toHaveBeenCalledWith({
+          Bucket: 'test-bucket',
+          Key: `blocks/did:example:alice/${testCid}`,
+        })
+        expect(server.connectionCount).toBe(0)
+      },
+    )
 
-  beforeEach(async () => {
-    server = new FakeS3Server()
-    endpoint = await server.listen()
-  })
-
-  afterEach(async () => {
-    await server.close()
-  })
-
-  const createBlobStore = (cfg: {
-    uploadTimeoutMs?: number
-    requestTimeoutMs?: number
-    maxAttempts?: number
-  }) => {
-    return new S3BlobStore('did:example:alice', {
-      bucket: 'test-bucket',
-      region: 'us-east-1',
-      endpoint,
-      forcePathStyle: true,
-      credentials: { accessKeyId: 'key', secretAccessKey: 'secret' },
-      ...cfg,
+    it('does not download the blob when creating a URL', async ({
+      server,
+      createBlobStore,
+    }) => {
+      using handler = vi
+        .spyOn(server, 'handler')
+        .mockImplementation((req, res) => {
+          expect(req.method).toBe('HEAD')
+          res.writeHead(200).end()
+        })
+      await using store = createBlobStore({ presignedDownloads: true })
+      const location = await store.getDownloadUrl(testCid, 'text/html')
+      assert(location)
+      const url = new URL(location)
+      expect(url.origin).toBe(server.endpoint)
+      expect(url.searchParams.get('response-content-type')).toBe('text/html')
+      expect(url.searchParams.get('response-content-disposition')).toContain(
+        'attachment;',
+      )
+      expect(handler).toHaveBeenCalledOnce()
     })
-  }
 
-  it('reaps stalled requests at requestTimeoutMs and succeeds on retry', async () => {
+    it.for([
+      { name: 'a parameter', mimeType: 'text/plain; charset=utf-8' },
+      { name: 'a quoted parameter', mimeType: 'text/plain; x="a b"' },
+    ])(
+      'keeps a content type with $name',
+      async ({ mimeType }, { server, createBlobStore }) => {
+        using _ = vi
+          .spyOn(server, 'handler')
+          .mockImplementation((req, res) => res.writeHead(200).end())
+        await using store = createBlobStore({ presignedDownloads: true })
+        const location = await store.getDownloadUrl(testCid, mimeType)
+        assert(location)
+        const url = new URL(location)
+        expect(url.searchParams.get('response-content-type')).toBe(mimeType)
+      },
+    )
+
+    it.for([
+      { name: 'a line break', mimeType: 'text/html\r\nx-injected: 1' },
+      { name: 'a NUL character', mimeType: 'text/html\0' },
+      { name: 'a non-ASCII character', mimeType: 'image/jpég' },
+      { name: 'surrounding whitespace', mimeType: ' image/jpeg' },
+      { name: 'no value', mimeType: '' },
+    ])(
+      'falls back to application/octet-stream for a content type with $name',
+      async ({ mimeType }, { server, createBlobStore }) => {
+        using _ = vi
+          .spyOn(server, 'handler')
+          .mockImplementation((req, res) => res.writeHead(200).end())
+        await using store = createBlobStore({ presignedDownloads: true })
+        const location = await store.getDownloadUrl(testCid, mimeType)
+        assert(location)
+        const url = new URL(location)
+        expect(url.searchParams.get('response-content-type')).toBe(
+          'application/octet-stream',
+        )
+      },
+    )
+
+    it.for([
+      { name: 'by default', presignedDownloads: undefined },
+      { name: 'when disabled', presignedDownloads: false },
+    ])(
+      'issues no URL $name',
+      async ({ presignedDownloads }, { server, createBlobStore }) => {
+        using handler = vi.spyOn(server, 'handler')
+        await using store = createBlobStore({ presignedDownloads })
+        await expect(
+          store.getDownloadUrl(testCid, 'image/jpeg'),
+        ).resolves.toBeUndefined()
+        expect(handler).not.toHaveBeenCalled()
+      },
+    )
+
+    it('rejects missing objects before issuing a URL', async ({
+      server,
+      createBlobStore,
+    }) => {
+      using handler = vi
+        .spyOn(server, 'handler')
+        .mockImplementation((req, res) => {
+          res.writeHead(404).end()
+        })
+      await using store = createBlobStore({ presignedDownloads: true })
+      await expect(
+        store.getDownloadUrl(testCid, 'image/jpeg'),
+      ).rejects.toSatisfy((err) => err instanceof BlobNotFoundError)
+      expect(handler).toHaveBeenCalledOnce()
+    })
+
+    it('preserves storage errors', async ({ server, createBlobStore }) => {
+      using handler = vi
+        .spyOn(server, 'handler')
+        .mockImplementation((req, res) => {
+          res.writeHead(403).end()
+        })
+      await using store = createBlobStore({ presignedDownloads: true })
+      await expect(
+        store.getDownloadUrl(testCid, 'image/jpeg'),
+      ).rejects.toSatisfy((err) => !(err instanceof BlobNotFoundError))
+      expect(handler).toHaveBeenCalledOnce()
+    })
+  })
+
+  it('reaps stalled requests at requestTimeoutMs and succeeds on retry', async ({
+    server,
+    createBlobStore,
+  }) => {
     // First request stalls, second succeeds. The SDK should reap the stalled
     // request after "requestTimeoutMs" and transparently retry, well within
     // the total "uploadTimeoutMs" budget.
@@ -122,7 +345,10 @@ describe(S3BlobStore, () => {
     expect(putCalls.length).toBeGreaterThanOrEqual(2)
   })
 
-  it('translates stalled connection errors into "Blob upload timed out"', async () => {
+  it('translates stalled connection errors into "Blob upload timed out"', async ({
+    server,
+    createBlobStore,
+  }) => {
     // All requests stall. With retries disabled, the socket idle timeout
     // ("requestTimeoutMs") should reject the upload long before the total
     // upload budget ("uploadTimeoutMs") is exhausted.
@@ -149,7 +375,10 @@ describe(S3BlobStore, () => {
     expect(Date.now() - start).toBeLessThan(10_000)
   })
 
-  it('aborts the upload after uploadTimeoutMs', async () => {
+  it('aborts the upload after uploadTimeoutMs', async ({
+    server,
+    createBlobStore,
+  }) => {
     // All requests stall, and the socket idle timeout is larger than the
     // total upload budget: the AbortSignal based upload timeout should kick
     // in.
@@ -186,7 +415,10 @@ describe(S3BlobStore, () => {
     // 3s (unless stalled), the idle timeout does not apply while the response
     // body is being streamed.
 
-    it('does not reap slow downloads mid-stream (requestTimeoutMs >= 6s)', async () => {
+    it('does not reap slow downloads mid-stream (requestTimeoutMs >= 6s)', async ({
+      server,
+      createBlobStore,
+    }) => {
       const idleMs = 7_000
       using _handlerMock = vi
         .spyOn(server, 'handler')
@@ -206,7 +438,10 @@ describe(S3BlobStore, () => {
       expect(Date.now() - start).toBeGreaterThanOrEqual(idleMs)
     }, 15_000)
 
-    it('reaps stalled downloads that never receive response headers', async () => {
+    it('reaps stalled downloads that never receive response headers', async ({
+      server,
+      createBlobStore,
+    }) => {
       using _handlerMock = vi
         .spyOn(server, 'handler')
         .mockImplementation(stallHandler)
@@ -225,7 +460,10 @@ describe(S3BlobStore, () => {
       expect(Date.now() - start).toBeLessThan(6_000)
     })
 
-    it('reaps slow downloads mid-stream when requestTimeoutMs < 6s', async () => {
+    it('reaps slow downloads mid-stream when requestTimeoutMs < 6s', async ({
+      server,
+      createBlobStore,
+    }) => {
       // @NOTE This characterizes why "requestTimeoutMs" should be kept above
       // 6s: below that threshold, @smithy/node-http-handler arms the socket
       // idle timeout immediately and keeps it armed while the response body
@@ -245,6 +483,171 @@ describe(S3BlobStore, () => {
       })
 
       await expect(store.getBytes(testCid)).rejects.toThrow()
+    })
+  })
+
+  describe('connection reuse', () => {
+    it('shares one connection pool across stores from creator()', async ({
+      server,
+      createConfig,
+    }) => {
+      using _handlerMock = vi
+        .spyOn(server, 'handler')
+        .mockImplementation((req, res) => {
+          req.resume()
+          res.writeHead(200, { 'content-length': '3' }).end('foo')
+        })
+
+      const creator = S3BlobStore.creator(createConfig({}))
+      for (let i = 0; i < 10; i++) {
+        await creator(`did:example:user${i}`).getBytes(testCid)
+      }
+
+      expect(server.connectionCount).toBe(1)
+    })
+
+    it('does not cap concurrent connections', async ({
+      server,
+      createConfig,
+    }) => {
+      // Hold every response open until all requests have reached the server.
+      // A capped pool (the SDK defaults to 50 sockets) would queue the excess
+      // requests and never get there.
+      const concurrency = 64
+      let release!: () => void
+      const released = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      let received = 0
+      using _handlerMock = vi
+        .spyOn(server, 'handler')
+        .mockImplementation((req, res) => {
+          req.resume()
+          res.writeHead(200, { 'content-length': '3' })
+          res.write('f')
+          if (++received === concurrency) release()
+          released.then(() => res.end('oo'))
+        })
+
+      const creator = S3BlobStore.creator(createConfig({}))
+      const downloads = Array.from({ length: concurrency }, (_, i) =>
+        creator(`did:example:user${i}`).getBytes(testCid),
+      )
+
+      await released
+      await expect(Promise.all(downloads)).resolves.toHaveLength(concurrency)
+      expect(server.connectionCount).toBe(concurrency)
+    })
+  })
+
+  describe('resource cleanup', () => {
+    const getHandler: RequestHandler = (req, res) => {
+      req.resume()
+      res.writeHead(200, { 'content-length': '3' }).end('foo')
+    }
+
+    it('destroys its owned client and frees its sockets on dispose', async ({
+      server,
+      createBlobStore,
+    }) => {
+      using _handlerMock = vi
+        .spyOn(server, 'handler')
+        .mockImplementation(getHandler)
+      using destroySpy = vi.spyOn(S3.prototype, 'destroy')
+
+      // No client passed => the store owns the client it creates.
+      const store = createBlobStore({})
+      await store.getBytes(testCid)
+
+      // The request opened a keep-alive socket that stays open until disposal.
+      expect(server.openConnections).toBe(1)
+      expect(destroySpy).not.toHaveBeenCalled()
+
+      await store[Symbol.asyncDispose]()
+
+      expect(destroySpy).toHaveBeenCalledTimes(1)
+      // Destroying the client tears down its agent, closing the idle socket.
+      await waitFor(() => server.openConnections === 0)
+    })
+
+    it('does not destroy an externally-provided client on dispose', async ({
+      server,
+      createConfig,
+    }) => {
+      using _handlerMock = vi
+        .spyOn(server, 'handler')
+        .mockImplementation(getHandler)
+
+      const client = new S3({
+        region: 'us-east-1',
+        endpoint: server.endpoint,
+        forcePathStyle: true,
+        credentials: { accessKeyId: 'key', secretAccessKey: 'secret' },
+      })
+      try {
+        const destroySpy = vi.spyOn(client, 'destroy')
+        const store = new S3BlobStore(
+          'did:example:alice',
+          createConfig({}),
+          client,
+        )
+        await store.getBytes(testCid)
+
+        await store[Symbol.asyncDispose]()
+
+        // The store borrows the client; its owner is responsible for teardown.
+        expect(destroySpy).not.toHaveBeenCalled()
+        expect(server.openConnections).toBe(1)
+      } finally {
+        client.destroy()
+      }
+    })
+
+    it('destroys the shared client when the creator is disposed', async ({
+      server,
+      createConfig,
+    }) => {
+      using _handlerMock = vi
+        .spyOn(server, 'handler')
+        .mockImplementation(getHandler)
+      using destroySpy = vi.spyOn(S3.prototype, 'destroy')
+
+      const creator = S3BlobStore.creator(createConfig({}))
+      for (let i = 0; i < 3; i++) {
+        await creator(`did:example:user${i}`).getBytes(testCid)
+      }
+
+      // All stores share one client, which the creator (not the stores) owns.
+      expect(server.openConnections).toBe(1)
+      expect(destroySpy).not.toHaveBeenCalled()
+
+      await creator[Symbol.asyncDispose]()
+
+      expect(destroySpy).toHaveBeenCalledTimes(1)
+      await waitFor(() => server.openConnections === 0)
+    })
+
+    it('does not destroy the shared client when a creator store is disposed', async ({
+      server,
+      createConfig,
+    }) => {
+      using _handlerMock = vi
+        .spyOn(server, 'handler')
+        .mockImplementation(getHandler)
+      using destroySpy = vi.spyOn(S3.prototype, 'destroy')
+
+      const creator = S3BlobStore.creator(createConfig({}))
+      const store = creator('did:example:alice')
+      await store.getBytes(testCid)
+
+      await store[Symbol.asyncDispose]()
+
+      // The store does not own the shared client, so its socket stays open.
+      expect(destroySpy).not.toHaveBeenCalled()
+      expect(server.openConnections).toBe(1)
+
+      await creator[Symbol.asyncDispose]()
+      expect(destroySpy).toHaveBeenCalledTimes(1)
     })
   })
 })

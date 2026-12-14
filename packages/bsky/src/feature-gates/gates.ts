@@ -4,17 +4,17 @@
  * defined.
  */
 export enum Gate {
-  SuggestedUsersDiscoverEnable = 'suggested_users:discover_agent:enable',
   SuggestedUsersSocialProofEnable = 'suggested_users:social_proof:enable',
   ThreadsReplyRankingExplorationEnable = 'threads:reply_ranking_exploration:enable',
   SearchFilteringExplorationEnable = 'search:filtering_exploration:enable',
   SuggestedUsersForExploreEnable = 'suggested_users:for_explore:enable',
   SuggestedUsersForDiscoverEnable = 'suggested_users:for_discover:enable',
   SuggestedUsersForSeeMoreEnable = 'suggested_users:for_see_more:enable',
-  SearchV2Enable = 'search:v2:enable',
-  IrisFeed = 'iris:feed:enable',
-  OpThreadMetadataEnable = 'op_thread_metadata:enable',
+  SuggestedUsersIrisEnable = 'suggested_users:iris:enable',
+  TypeaheadServiceEnable = 'search:typeahead_service:enable',
   KnownLikersFeedEnable = 'known_likers:feed:enable',
+  AtmosphereScreenEndpointsEnable = 'atmosphere_screen_endpoints:enable',
+  WebpageAssociationsDisable = 'webpage_associations:disable',
 
   // temp
   AATest = 'aa-test-appview',
@@ -25,4 +25,9 @@ export enum Gate {
  * analytics purposes. This is useful for gates that are not user-facing or are
  * overly noisy.
  */
-export const IGNORE_METRICS_FOR_GATES: Set<Gate> = new Set([])
+export const IGNORE_METRICS_FOR_GATES: Set<Gate> = new Set([
+  // Checked on every actor typeahead request, i.e. every keystroke.
+  Gate.TypeaheadServiceEnable,
+  // Kill switch checked whenever post hydration needs webpage associations.
+  Gate.WebpageAssociationsDisable,
+])

@@ -28,6 +28,26 @@ msgstr "{0, plural, one {il y a # minute} other {il y a # minutes}}"
 msgid "{0, plural, one {yesterday} other {# days ago}}"
 msgstr "{0, plural, one {hier} other {il y a # jours}}"
 
+#: src/components/feedback/retry-after-notice.tsx
+msgid "{remaining, plural, one {Please try again in # second.} other {Please try again in # seconds.}}"
+msgstr "{remaining, plural, one {Veuillez réessayer dans # seconde.} other {Veuillez réessayer dans # secondes.}}"
+
+#: src/components/utils/scope-description.tsx
+msgid "+{more} more"
+msgstr "+{more} de plus"
+
+#: src/components/utils/scope-description.tsx
+msgid "<0/> spaces"
+msgstr "Espaces <0/>"
+
+#: src/components/utils/scope-description.tsx
+msgid "<0/> spaces on <1/>"
+msgstr "Espaces <0/> sur <1/>"
+
+#: src/components/utils/scope-description.tsx
+msgid "<0/> spaces you own"
+msgstr "Vos espaces <0/>"
+
 #: src/routes/account/u/$accountId/-about/en.tsx
 msgid "<0>AT Protocol</0> — Technical documentation for developers"
 msgstr "<0>AT Protocol</0> — Documentation technique pour les développeurs"
@@ -36,6 +56,14 @@ msgstr "<0>AT Protocol</0> — Documentation technique pour les développeurs"
 msgid "<0>Bluesky Social</0> — General information about the network"
 msgstr "<0>Bluesky Social</0> — Informations générales sur le réseau"
 
+#: src/components/utils/scope-description.tsx
+msgid "<0>Create</0> spaces."
+msgstr "<0>Créer</0> des espaces."
+
+#: src/components/utils/scope-description.tsx
+msgid "<0>Delete</0> spaces."
+msgstr "<0>Supprimer</0> des espaces."
+
 #: src/routes/account/u/$accountId/-about/en.tsx
 msgid "<0>Learn more</0><1>Want to learn more about the technology and network behind your Atmosphere account?</1>"
 msgstr "<0>En savoir plus</0><1>Vous voulez en savoir plus sur la technologie et le réseau derrière votre compte Atmosphère ?</1>"
@@ -43,6 +71,10 @@ msgstr "<0>En savoir plus</0><1>Vous voulez en savoir plus sur la technologie et
 #: src/routes/account/u/$accountId/-about/en.tsx
 msgid "<0>This website: your account control center</0><1>The website you're on right now is your <2>account management hub</2>. Here you can:</1><3><4>Update your email address and password</4><5>Manage your personal data and security settings</5><6>View and manage active sessions across devices (browsers where you're signed in)</6></3><7>This place is where you control the fundamental aspects of your Atmosphere identity, independently of any app-specific details like the profile you have on the <8>Bluesky social app</8>.</7><9>Your Atmosphere account is currently hosted by <10/>, one of many hosting providers in the Atmosphere network. You can switch to a different one at any time without losing your account, identity, or data.</9>"
 msgstr "<0>Ce site web : le centre de contrôle de votre compte</0><1>Le site web sur lequel vous êtes actuellement est votre <2>centre de gestion de compte</2>. Ici, vous pouvez :</1><3><4>Mettre à jour votre adresse email et votre mot de passe</4><5>Gérer vos données personnelles et les paramètres de sécurité</5><6>Afficher et gérer les sessions actives sur tous les appareils (navigateurs où une session est ouverte)</6></3><7>C'est ici que vous pouvez contrôler les aspects fondamentaux de votre identité Atmosphère, indépendamment des aspects spécifiques liés à une application, comme par exemple le profil que vous avez sur <8>Bluesky</8>.</7><9>Votre compte Atmosphère est actuellement hébergé par <10/>, l'un des nombreux fournisseurs d'hébergement du réseau Atmosphère. Vous pouvez à tout moment changer de fournisseur sans perdre votre compte, votre identité ou vos données.</9>"
+
+#: src/components/utils/scope-description.tsx
+msgid "<0>Update</0> spaces: change their settings and members."
+msgstr "<0>Modifier</0> des espaces : changer leurs paramètres et leurs membres."
 
 #: src/routes/account/u/$accountId/-about/en.tsx
 msgid "<0>Use it across multiple apps</0><1>Your Atmosphere account works with the <2>Bluesky Social App</2> and any other social apps built on the same network.</1><3>Just like you can use the same email address to sign into different websites, your Atmosphere account lets you sign into different social apps while keeping the same identity, connections, and content.</3><4>When you see options to log in with an Atmosphere account or \"internet handle\" on other apps, you can use your existing account <5><6/></5> instead of creating a new one.</4>"
@@ -142,6 +174,37 @@ msgstr "Ajoutez le champ suivant à la configuration DNS de votre domaine."
 msgid "alice.com"
 msgstr "alice.com"
 
+#. placeholder {0}: domains?.[0] ?? '.example.com'
+#: src/components/forms/fields/handle-field.tsx
+msgid "alice{0}"
+msgstr "alice{0}"
+
+#: src/components/forms/fields/email-field.tsx
+#: src/components/forms/fields/identifier-field.tsx
+msgid "alice@example.com"
+msgstr "alice@exemple.fr"
+
+#: src/components/utils/scope-description.tsx
+msgid "All <0/> spaces"
+msgstr "Tous les espaces <0/>"
+
+#: src/components/utils/scope-description.tsx
+msgid "All spaces"
+msgstr "Tous les espaces"
+
+#: src/components/utils/scope-description.tsx
+msgid "All spaces on <0/>"
+msgstr "Tous les espaces sur <0/>"
+
+#: src/components/utils/scope-description.tsx
+msgid "All spaces on the network"
+msgstr "Tous les espaces du réseau"
+
+#: src/components/utils/scope-description.tsx
+msgid "All spaces you own"
+msgstr "Tous vos espaces"
+
+#: src/components/disable-email-auth-factor-dialog.tsx
 #: src/components/reset-password-view.tsx
 #: src/components/update-password-dialog.tsx
 #: src/components/verify-email-dialog.tsx
@@ -152,20 +215,24 @@ msgstr "Vous avez déjà un code ?"
 msgid "An application on your device"
 msgstr "Une application sur votre appareil"
 
-#: src/components/error-view.tsx
+#: src/lib/api.ts
+msgid "An email address is required."
+msgstr "Une adresse email est requise."
+
 #: src/lib/notification-message.ts
 msgid "An error occurred"
 msgstr "Une erreur s'est produite"
 
 #: src/lib/api.ts
-msgid "An unexpected error occurred. Please try again."
-msgstr "Une erreur inattendue s'est produite. Veuillez réessayer."
+msgid "An unexpected error occurred."
+msgstr "Une erreur inattendue s'est produite."
 
+#: src/components/error-view.tsx
 #: src/components/feedback/error-notice.tsx
 msgid "An unknown error occurred"
 msgstr "Une erreur inconnue s'est produite"
 
-#: src/components/sign-in-picker.tsx
+#: src/components/utils/account-card.tsx
 msgid "Another account"
 msgstr "Un autre compte"
 
@@ -194,9 +261,17 @@ msgstr "Applications"
 msgid "Apps may access your account in the background (to check notifications, sync data, etc.) even when you're not actively using them. This is normal behavior and will update the \"last accessed\" time."
 msgstr "Les applications peuvent accéder à votre compte en arrière-plan (pour vérifier les notifications, synchroniser les données, etc.) même lorsque vous ne les utilisez pas activement. C'est un comportement normal qui sera reflété dans l'heure de \"dernier accès\"."
 
+#: src/routes/account/u/$accountId/apps.tsx
+msgid "Apps that can use your account. Revoke any you no longer use."
+msgstr "Applications pouvant utiliser votre compte. Révoquez celles que vous n'utilisez plus."
+
 #: src/components/delete-account-dialog.tsx
 msgid "Are you really, really sure?"
 msgstr "Êtes-vous vraiment, vraiment sûr ?"
+
+#: src/components/forms/fields/handle-field.tsx
+msgid "Atmosphere handle"
+msgstr "Identifiant Atmosphere"
 
 #: src/components/authenticate-welcome-view.tsx
 msgctxt "AuthenticationPage"
@@ -238,10 +313,6 @@ msgstr "Services de l'application Bluesky"
 #: src/components/utils/scope-description.tsx
 msgid "Bluesky Chat services"
 msgstr "Services de messagerie Bluesky"
-
-#: src/components/consent-form.tsx
-msgid "By clicking <0>Authorize</0>, you will grant this application access to your account in accordance with its <1>terms of service</1> and <2>privacy policy</2>."
-msgstr "En cliquant sur <0>Autoriser</0>, vous accorderez à cette application l'accès à votre compte conformément à ses <1>conditions d'utilisation</1> et sa <2>politique de confidentialité</2>."
 
 #: src/components/sign-up-disclaimer.tsx
 msgid "By creating an account you agree to the <0>Terms of Service</0> and the <1>Privacy Policy</1> of this service."
@@ -329,6 +400,7 @@ msgstr "Client"
 msgid "Close"
 msgstr "Fermer"
 
+#: src/components/error-view.tsx
 #: src/components/feedback/error-details.tsx
 msgctxt "Error"
 msgid "Code"
@@ -352,13 +424,16 @@ msgstr "Code de confirmation"
 msgid "Confirmation email sent"
 msgstr "Email de confirmation envoyé"
 
-#: src/cookie-error-page.tsx
-msgid "Continue"
-msgstr "Continuer"
+#: src/components/sign-in-view.tsx
+msgctxt "AuthenticationPage"
+msgid "Continue with\n"
+"an existing account"
+msgstr "Continuer avec\n"
+"un compte existant"
 
 #: src/cookie-error-page.tsx
-msgid "Cookie Error"
-msgstr "Erreur de cookies"
+msgid "Cookies are blocked"
+msgstr "Les cookies sont bloqués"
 
 #: src/components/forms/copy-button.tsx
 msgid "Copied"
@@ -367,6 +442,10 @@ msgstr "Copié"
 #: src/components/forms/copy-button.tsx
 msgid "Copy to clipboard"
 msgstr "Copier dans le presse-papiers"
+
+#: src/components/utils/scope-description.tsx
+msgid "Could permanently break or steal your account"
+msgstr "Pourrait casser de façon permanente, ou même usurper, votre compte"
 
 #: src/components/utils/scope-description.tsx
 msgid "Create"
@@ -432,9 +511,30 @@ msgstr "Appareil"
 msgid "Devices"
 msgstr "Appareils"
 
+#: src/components/utils/scope-description.tsx
+msgid "DID: <0>{authority}</0>"
+msgstr "DID : <0>{authority}</0>"
+
 #: src/components/forms/fields/token-field.tsx
 msgid "Didn't receive a code? <0>Click here to resend.</0>"
 msgstr "Vous n'avez pas reçu de code ? <0>Renvoyer un code</0>"
+
+#: src/components/disable-email-auth-factor-dialog.tsx
+msgid "Disable 2FA"
+msgstr "Désactiver la 2FA"
+
+#: src/components/disable-email-auth-factor-dialog.tsx
+msgid "Disable two-factor authentication"
+msgstr "Désactiver l'authentification à deux facteurs"
+
+#: src/routes/account/u/$accountId/manage.tsx
+msgctxt "2FA"
+msgid "Disabled"
+msgstr "Désactivée"
+
+#: src/components/disable-email-auth-factor-dialog.tsx
+msgid "Disabling two-factor authentication makes your account less secure."
+msgstr "Désactiver l'authentification à deux facteurs rend votre compte moins sécurisé."
 
 #: src/components/forms/input-handle-custom-instructions.tsx
 msgid "DNS"
@@ -455,7 +555,6 @@ msgid "Email"
 msgstr "Email"
 
 #: src/components/forms/fields/email-field.tsx
-#: src/components/reset-password-request-form.tsx
 #: src/routes/account/u/$accountId/manage.tsx
 msgid "Email address"
 msgstr "Adresse email"
@@ -472,6 +571,18 @@ msgstr "Demande de modification d'adresse email envoyée"
 msgid "Email change successful"
 msgstr "Modification de l'adresse email réussie"
 
+#: src/data/email.ts
+msgid "Email login verification disabled"
+msgstr "Vérification de connexion par email désactivée"
+
+#: src/data/email.ts
+msgid "Email login verification enabled"
+msgstr "Vérification de connexion par email activée"
+
+#: src/routes/account/u/$accountId/manage.tsx
+msgid "Email not verified"
+msgstr "E-mail non vérifié"
+
 #: src/components/forms/input-handle-custom-instructions.tsx
 msgid "Email these instructions"
 msgstr "Envoyer ces instructions par email"
@@ -480,41 +591,55 @@ msgstr "Envoyer ces instructions par email"
 msgid "Email verified"
 msgstr "Adresse email vérifiée"
 
+#: src/components/enable-email-auth-factor-dialog.tsx
+msgid "Enable"
+msgstr "Activer"
+
+#: src/components/enable-email-auth-factor-dialog.tsx
+msgid "Enable two-factor authentication"
+msgstr "Activer l'authentification à deux facteurs"
+
+#: src/routes/account/u/$accountId/manage.tsx
+msgctxt "2FA"
+msgid "Enabled"
+msgstr "Activée"
+
 #: src/components/forms/fields/new-password-field.tsx
 msgid "Enter a password"
 msgstr "Saisissez un mot de passe"
 
 #: src/components/reset-password-view.tsx
-msgid "Enter the code you received to reset your password."
-msgstr "Saisissez le code que vous avez reçu pour réinitialiser votre mot de passe."
+msgid "Enter the code you received by email to reset your password."
+msgstr "Saisissez le code reçu par e-mail pour réinitialiser votre mot de passe."
 
 #: src/components/update-handle-custom-form.tsx
 msgid "Enter the domain you want to use"
 msgstr "Saisissez le domaine que vous souhaitez utiliser"
 
-#: src/components/reset-password-view.tsx
-msgid "Enter the email you used to create your account. We'll send you a \"reset code\" so you can set a new password."
-msgstr "Saisissez l'email que vous avez utilisé pour créer votre compte. Nous vous enverrons un \"code de réinitialisation\" pour que vous puissiez définir un nouveau mot de passe."
+#: src/components/disable-email-auth-factor-dialog.tsx
+msgid "Enter the security code we sent to <0>{email}</0> to disable email two-factor authentication."
+msgstr "Saisissez le code de sécurité que nous avons envoyé à <0>{email}</0> pour désactiver l'authentification à deux facteurs par email."
 
-#: src/components/reset-password-request-form.tsx
-msgid "Enter your email address"
-msgstr "Saisissez votre adresse email"
+#: src/components/reset-password-view.tsx
+msgid "Enter your account's identifier and we'll send you a reset code."
+msgstr "Saisissez l'identifiant de votre compte et nous vous enverrons un code de réinitialisation."
 
 #: src/components/forms/fields/new-password-field.tsx
 msgid "Enter your new password"
 msgstr "Saisissez votre nouveau mot de passe"
 
+#: src/components/sign-in-form.tsx
 #: src/components/sign-in-view.tsx
 msgid "Enter your password"
 msgstr "Saisissez votre mot de passe"
 
-#: src/components/sign-in-view.tsx
-msgid "Enter your username and password"
-msgstr "Saisissez votre nom d'utilisateur et votre mot de passe"
-
 #: src/components/deactivate-account-dialog.tsx
 msgid "Every app currently connected to your account, as well as any \"app passwords\" you've created, will be revoked. You'll need to sign back in when you reactivate."
 msgstr "Toutes les applications actuellement connectées à votre compte, ainsi que les « mots de passe d'application » que vous avez créés, seront révoqués. Vous devrez vous reconnecter lors de la réactivation."
+
+#: src/components/utils/scope-description.tsx
+msgid "Every space and all of your personal data"
+msgstr "Tous vos espaces et toutes vos données personnelles"
 
 #: src/components/sign-up-credentials-form.tsx
 msgid "example-com-xxxxx-xxxxx"
@@ -540,6 +665,14 @@ msgstr "Échec de la désactivation du compte"
 #: src/data/account.ts
 msgid "Failed to delete account"
 msgstr "Échec de la suppression du compte"
+
+#: src/data/email.ts
+msgid "Failed to disable email login verification"
+msgstr "Échec de la désactivation de la vérification de connexion par email"
+
+#: src/data/email.ts
+msgid "Failed to enable email login verification"
+msgstr "Échec de l'activation de la vérification de connexion par email"
 
 #: src/routes/account/u/$accountId/apps.tsx
 msgid "Failed to load connected apps"
@@ -576,6 +709,10 @@ msgstr "Échec de la révocation de l'accès"
 #: src/data/account.ts
 msgid "Failed to send confirmation email"
 msgstr "Échec de l'envoi de l'email de confirmation"
+
+#: src/data/email.ts
+msgid "Failed to send security code"
+msgstr "Échec de l'envoi du code de sécurité"
 
 #: src/data/email.ts
 msgid "Failed to send verification email"
@@ -617,9 +754,13 @@ msgstr "Mot de passe oublié"
 msgid "Forgot?"
 msgstr "Oublié ?"
 
+#: src/components/error-view.tsx
+msgid "Go back"
+msgstr "Retour"
+
 #: src/components/consent-view.tsx
-msgid "Grant access to your <0/> account"
-msgstr "Accorder l'accès à votre compte <0/>"
+msgid "Grant access to your account:"
+msgstr "Accorder l'accès à votre compte :"
 
 #. placeholder {0}: instructionsMethods .map(({ label, message, values }) => { return `${label}: ${message}\n${values.map(({ label, value }) => `${label}: ${value}`).join('\n')}` }) .join(`\n\n`)
 #: src/components/forms/input-handle-custom-instructions.tsx
@@ -665,13 +806,21 @@ msgstr "Hôte"
 msgid "HTTP"
 msgstr "HTTP"
 
-#: src/components/sign-in-form.tsx
-msgid "Identifier"
-msgstr "Identifiant"
+#: src/components/consent-form.tsx
+msgid "I agree to the {links}"
+msgstr "J'accepte les {links}"
+
+#: src/components/consent-form.tsx
+msgid "I trust this app with sensitive access to my account"
+msgstr "Je confie à cette application un accès sensible à mon compte"
 
 #: src/components/utils/scope-description.tsx
 msgid "Identity"
 msgstr "Identité"
+
+#: src/cookie-error-page.tsx
+msgid "If this keeps happening, allow cookies for {hostname} in your browser's privacy settings."
+msgstr "Si le problème persiste, autorisez les cookies pour {hostname} dans les paramètres de confidentialité de votre navigateur."
 
 #: src/components/forms/input-handle-custom-instructions.tsx
 msgid "If you have access to your domain's DNS configuration panel (e.g. via your domain registrar)"
@@ -710,11 +859,6 @@ msgstr "Adresse IP"
 msgid "It appears that you haven’t used this account to sign in to any apps yet."
 msgstr "Il semble que vous n'ayez pas encore utilisé ce compte pour vous connecter à des applications."
 
-#. placeholder {0}: url.hostname
-#: src/cookie-error-page.tsx
-msgid "It seems that your browser is not accepting cookies. Press \"Continue\" to try again. If the error persists, please ensure that your privacy settings allow cookies for the \"{0}\" website."
-msgstr "Il semble que votre navigateur n'accepte pas les cookies. Appuyez sur \"Continuer\" pour réessayer. Si l'erreur persiste, veuillez vous assurer que vos paramètres de confidentialité autorisent les cookies pour le site \"{0}\"."
-
 #: src/components/utils/date-ago.tsx
 msgid "just now"
 msgstr "à l'instant"
@@ -733,10 +877,6 @@ msgstr "Dernière connexion"
 msgctxt "verify email"
 msgid "Later"
 msgstr "Plus tard"
-
-#: src/components/reset-password-view.tsx
-msgid "Let's get your password reset!"
-msgstr "Réinitialisons votre mot de passe !"
 
 #: src/components/layouts/account-shell.tsx
 #: src/components/layouts/auth-shell.tsx
@@ -758,6 +898,11 @@ msgstr "Rendez un fichier texte avec le contenu ci-dessous disponible à l'URL s
 #: src/components/forms/fields/password-field.tsx
 msgid "Make visible"
 msgstr "Rendre visible"
+
+#: src/components/utils/scope-description.tsx
+msgctxt "SpaceAccess"
+msgid "Manage"
+msgstr "Gestion"
 
 #: src/routes/account/u/$accountId/route.tsx
 msgid "Manage applications that have access to your account"
@@ -811,6 +956,10 @@ msgstr "Nom"
 msgid "Navigation"
 msgstr "Navigation"
 
+#: src/components/sign-in-picker.tsx
+msgid "Need an account?"
+msgstr "Besoin d'un compte ?"
+
 #: src/components/update-email-dialog.tsx
 #: src/components/update-email-form.tsx
 msgid "New email address"
@@ -825,6 +974,15 @@ msgstr "Nouveau mot de passe"
 msgid "Next"
 msgstr "Suivant"
 
+#: src/components/utils/scope-description.tsx
+msgctxt "SpaceAccess"
+msgid "No access"
+msgstr "Aucun accès"
+
+#: src/components/utils/scope-description.tsx
+msgid "No access."
+msgstr "Aucun accès."
+
 #: src/components/session-list.tsx
 msgid "No matches"
 msgstr "Aucun résultat"
@@ -832,6 +990,10 @@ msgstr "Aucun résultat"
 #: src/components/reset-password-view.tsx
 msgid "Okay"
 msgstr "OK"
+
+#: src/components/sign-in-form.tsx
+msgid "Only enter your password on sites you trust."
+msgstr "Ne saisissez votre mot de passe que sur des sites de confiance."
 
 #: src/routes/__root.tsx
 msgid "Page not found"
@@ -923,6 +1085,10 @@ msgid "Please wait {remainingSeconds, plural, one {# second} other {# seconds}} 
 msgstr "Veuillez patienter {remainingSeconds, plural, one {# seconde} other {# secondes}} avant de réessayer."
 
 #: src/components/utils/link-title.tsx
+msgid "Privacy"
+msgstr "Confidentialité"
+
+#: src/components/utils/link-title.tsx
 msgid "Privacy Policy"
 msgstr "Politique de Confidentialité"
 
@@ -939,6 +1105,15 @@ msgstr "Réactiver"
 msgid "Reactivate account"
 msgstr "Réactiver le compte"
 
+#: src/components/reactivate-account-view.tsx
+msgid "Reactivating makes your profile and content visible again."
+msgstr "La réactivation rend votre profil et votre contenu à nouveau visibles."
+
+#: src/components/utils/scope-description.tsx
+msgctxt "SpaceAccess"
+msgid "Read"
+msgstr "Lecture"
+
 #: src/components/utils/scope-description.tsx
 msgid "Read and send messages"
 msgstr "Lire et envoyer des messages"
@@ -948,12 +1123,25 @@ msgid "Read and update your account's email address"
 msgstr "Lire et mettre à jour l'adresse email de votre compte"
 
 #: src/components/utils/scope-description.tsx
+msgid "Read only your own data."
+msgstr "Lire uniquement vos propres données."
+
+#: src/components/utils/scope-description.tsx
+msgctxt "SpaceAccess"
+msgid "Read own data"
+msgstr "Lecture de vos données"
+
+#: src/components/utils/scope-description.tsx
 msgid "Read your account's email address"
 msgstr "Lire l'adresse email de votre compte"
 
 #: src/components/utils/scope-description.tsx
 msgid "Read your private preferences"
 msgstr "Lire vos préférences privées"
+
+#: src/components/utils/scope-description.tsx
+msgid "Read-only access."
+msgstr "Accès en lecture seule."
 
 #: src/components/sign-in-form.tsx
 msgid "Remember this account on this device"
@@ -962,6 +1150,10 @@ msgstr "Se souvenir de ce compte sur cet appareil"
 #: src/components/utils/scope-description.tsx
 msgid "Repository"
 msgstr "Données publiques"
+
+#: src/components/enable-email-auth-factor-dialog.tsx
+msgid "Require an email code to sign in to your account."
+msgstr "Exiger un code envoyé par email pour vous connecter à votre compte."
 
 #: src/components/reset-password-confirm-form.tsx
 msgid "Reset code"
@@ -1002,21 +1194,26 @@ msgstr "Étape de sécurité requise"
 msgid "Select another account"
 msgstr "Sélectionner un autre compte"
 
-#: src/components/forms/fields/handle-field.tsx
+#: src/components/forms/fields/new-handle-field.tsx
 msgid "Select domain"
 msgstr "Sélectionner le domaine"
-
-#: src/components/sign-in-view.tsx
-msgid "Select from an existing account"
-msgstr "Sélectionner un compte"
 
 #: src/components/delete-account-dialog.tsx
 msgid "Send email"
 msgstr "Envoyer l'email"
 
+#: src/components/disable-email-auth-factor-dialog.tsx
+msgid "Send email to verify"
+msgstr "Envoyer un email de vérification"
+
 #: src/components/forms/request-code-button.tsx
+#: src/components/update-password-dialog.tsx
 msgid "Send verification code"
 msgstr "Envoyer le code de vérification"
+
+#: src/components/utils/scope-description.tsx
+msgid "Share email"
+msgstr "Partager l'adresse email"
 
 #: src/components/sign-in-view.tsx
 msgctxt "AuthenticationPage"
@@ -1033,10 +1230,6 @@ msgstr "Se connecter"
 #: src/components/sign-in-picker.tsx
 msgid "Sign in as {0}"
 msgstr "Se connecter en tant que {0}"
-
-#: src/components/sign-in-picker.tsx
-msgid "Sign in as..."
-msgstr "Se connecter en tant que..."
 
 #: src/components/sign-in-picker.tsx
 msgid "Sign in to an account that is not listed"
@@ -1064,6 +1257,30 @@ msgstr "Connexion annulée"
 msgid "Sign-in complete"
 msgstr "Connexion terminée"
 
+#: src/cookie-error-page.tsx
+msgid "Sign-in needs cookies, and your browser isn't accepting them."
+msgstr "La connexion nécessite des cookies et votre navigateur ne les accepte pas."
+
+#: src/components/error-view.tsx
+msgid "Something went wrong"
+msgstr "Une erreur s'est produite"
+
+#: src/components/utils/scope-description.tsx
+msgid "Spaces"
+msgstr "Espaces"
+
+#: src/components/utils/scope-description.tsx
+msgid "Spaces (such as group chats, forums, or shared albums) hold data that's only visible to their members. The application requests the following access:"
+msgstr "Les espaces (comme les discussions de groupe, les forums ou les albums partagés) contiennent des données visibles uniquement par leurs membres. L'application demande les accès suivants :"
+
+#: src/components/utils/scope-description.tsx
+msgid "Spaces can hold personal data"
+msgstr "Les espaces peuvent contenir des données personnelles"
+
+#: src/components/utils/scope-description.tsx
+msgid "Spaces on <0/>"
+msgstr "Espaces sur <0/>"
+
 #: src/components/feedback/error-details.tsx
 msgctxt "Error"
 msgid "Stack"
@@ -1077,6 +1294,10 @@ msgstr "Étape {currentPosition} sur {count}"
 #: src/components/utils/password-strength-label.tsx
 msgid "Strong"
 msgstr "Fort"
+
+#: src/components/consent-form.tsx
+msgid "Subject to the app's <0>terms of service</0> and <1>privacy policy</1>."
+msgstr "Soumis aux <0>conditions d'utilisation</0> et à la <1>politique de confidentialité</1> de l'application."
 
 #: src/components/forms/form-shell.tsx
 msgid "Submit"
@@ -1103,8 +1324,17 @@ msgid "Temporarily activate or deactivate your account"
 msgstr "Activer ou désactiver temporairement votre compte"
 
 #: src/components/utils/link-title.tsx
+msgid "Terms"
+msgstr "Conditions"
+
+#: src/components/utils/link-title.tsx
 msgid "Terms of Service"
 msgstr "Conditions d'Utilisation"
+
+#. placeholder {0}: this.payload.identifier
+#: src/lib/api.ts
+msgid "The account \"{0}\" is hosted elsewhere."
+msgstr "Le compte \"{0}\" est hébergé ailleurs."
 
 #: src/components/utils/scope-description.tsx
 msgid "The application is asking for full control over your network identity, meaning that it could <0>permanently break</0>, or even <1>steal</1>, your account. Only grant this permission to applications you really trust."
@@ -1158,10 +1388,6 @@ msgstr "Le nom d'utilisateur est invalide"
 msgid "There is no time limit for account deactivation, come back any time."
 msgstr "Il n'y a pas de limite de temps pour la désactivation du compte, revenez quand vous le souhaitez."
 
-#: src/routes/account/u/$accountId/apps.tsx
-msgid "These apps have access to your account. An app may appear multiple times if you use it on different devices. You can revoke access to log out the app until you sign in again."
-msgstr "Ces applications ont accès à votre compte. Une application peut apparaître plusieurs fois si vous l'utilisez sur différents appareils. Vous pouvez révoquer l'accès pour déconnecter l'application jusqu'à ce que vous vous reconnectiez."
-
 #: src/components/oauth-session-details-dialog.tsx
 msgid "This app can uniquely identify you through your account."
 msgstr "Cette application peut vous identifier de manière unique grâce à votre compte."
@@ -1169,6 +1395,10 @@ msgstr "Cette application peut vous identifier de manière unique grâce à votr
 #: src/components/oauth-session-details-dialog.tsx
 msgid "This app has access to your account with the following permissions:"
 msgstr "Cette application a accès à votre compte avec les autorisations suivantes :"
+
+#: src/components/consent-form.tsx
+msgid "This application identifies itself as:"
+msgstr "Cette application s'identifie comme :"
 
 #: src/components/consent-form.tsx
 msgid "This application is requesting the following permissions (scopes) to access your account:"
@@ -1207,9 +1437,17 @@ msgstr "Cela supprimera de façon irréversible votre compte Bluesky et toutes l
 msgid "To change your password, you'll need to enter a security code sent to your email."
 msgstr "Pour changer votre mot de passe, vous devrez entrer un code de sécurité envoyé à votre adresse email."
 
+#: src/components/disable-email-auth-factor-dialog.tsx
+msgid "To disable your email two-factor authentication, please verify your access to <0>{email}</0>"
+msgstr "Pour désactiver votre authentification à deux facteurs par email, veuillez vérifier votre accès à <0>{email}</0>"
+
 #: src/components/verify-email-dialog.tsx
 msgid "To verify your email, you'll need to enter a security code sent to <0>{email}</0>."
 msgstr "Pour vérifier votre adresse email, vous devrez entrer un code de sécurité envoyé à <0>{email}</0>."
+
+#: src/lib/api.ts
+msgid "Too many attempts."
+msgstr "Trop de tentatives."
 
 #: src/components/utils/scope-description.tsx
 msgctxt "RPC aud"
@@ -1220,6 +1458,15 @@ msgstr "Auprès de"
 msgid "Troubleshoot"
 msgstr "Dépannage"
 
+#: src/components/error-view.tsx
+#: src/cookie-error-page.tsx
+msgid "Try again"
+msgstr "Réessayer"
+
+#: src/routes/account/u/$accountId/manage.tsx
+msgid "Two-factor authentication (2FA)"
+msgstr "Auth. à deux facteurs (2FA)"
+
 #: src/components/forms/input-handle-custom-instructions.tsx
 msgid "Type"
 msgstr "Type"
@@ -1228,9 +1475,13 @@ msgstr "Type"
 msgid "Type your domain"
 msgstr "Saisissez votre nom de domaine"
 
-#: src/components/forms/fields/handle-field.tsx
+#: src/components/forms/fields/new-handle-field.tsx
 msgid "Type your username"
 msgstr "Saisissez votre nom d'utilisateur"
+
+#: src/lib/api.ts
+msgid "Unable to verify that you are human. Please try again later."
+msgstr "Impossible de vérifier que vous êtes humain. Veuillez réessayer plus tard."
 
 #: src/contexts/session.tsx
 msgid "Unauthorized"
@@ -1269,7 +1520,7 @@ msgstr "Téléverser des fichiers"
 msgid "URL"
 msgstr "URL"
 
-#: src/components/forms/fields/handle-field.tsx
+#: src/components/forms/fields/new-handle-field.tsx
 msgid "Use {minLength}–{maxLength, plural, one {# letter, number or hyphen} other {# letters, numbers or hyphens}}"
 msgstr "Utilisez {minLength} à {maxLength, plural, one {# lettre, chiffre ou tiret} other {# lettres, chiffres ou tirets}}"
 
@@ -1281,11 +1532,16 @@ msgstr "Utiliser un nom d'utilisateur par défaut"
 msgid "Use a domain name I own"
 msgstr "Utiliser un nom de domaine que je possède"
 
+#: src/components/forms/fields/handle-field.tsx
 #: src/routes/account/u/$accountId/manage.tsx
 msgid "Username"
 msgstr "Nom d'utilisateur"
 
-#: src/components/sign-in-form.tsx
+#: src/components/forms/fields/identifier-field.tsx
+msgid "Username or Email"
+msgstr "Nom d'utilisateur ou email"
+
+#: src/components/forms/fields/identifier-field.tsx
 msgid "Username or email address"
 msgstr "Nom d'utilisateur ou adresse email"
 
@@ -1297,6 +1553,7 @@ msgstr "Nom d'utilisateur modifié"
 msgid "Value"
 msgstr "Valeur"
 
+#: src/components/disable-email-auth-factor-confirm-form.tsx
 #: src/components/update-email-dialog.tsx
 #: src/components/verify-email-confirm-form.tsx
 msgid "Verification code"
@@ -1314,19 +1571,23 @@ msgstr "Méthode de vérification"
 msgid "Verification successful!"
 msgstr "Vérification réussie !"
 
+#: src/routes/account/u/$accountId/manage.tsx
+msgctxt "verify email"
+msgid "Verify"
+msgstr "Vérifier"
+
 #: src/components/update-handle-dialog.tsx
 msgid "Verify and Save"
 msgstr "Vérifier et enregistrer"
 
-#: src/components/update-email-dialog.tsx
 #: src/routes/account/u/$accountId/manage.tsx
+msgid "Verify email to enable"
+msgstr "Vérifiez votre email pour activer"
+
+#: src/components/update-email-dialog.tsx
 msgctxt "verify email"
 msgid "Verify now"
 msgstr "Vérifier"
-
-#: src/components/sign-in-form.tsx
-msgid "Verify the website address before entering your password. Only sign in on sites you recognize and trust."
-msgstr "Vérifiez l'adresse du site avant de saisir votre mot de passe. N'entrez votre mot de passe que sur des sites que vous reconnaissez et en lesquels vous avez confiance."
 
 #: src/components/sign-up-view.tsx
 msgid "Verify you are human"
@@ -1336,17 +1597,18 @@ msgstr "Vérifiez que vous êtes humain"
 msgid "Verify your email"
 msgstr "Vérifier votre adresse email"
 
-#: src/components/consent-form.tsx
-msgid "wants to access your <0/> account"
-msgstr "veut accéder à votre compte <0/>"
+#. placeholder {0}: error.issuer
+#: src/components/reset-password-request-form.tsx
+msgid "Visit <0>{0}</0> to manage this account."
+msgstr "Visitez <0>{0}</0> pour gérer ce compte."
 
 #: src/components/consent-form.tsx
-msgid "wants to uniquely identify you through your <0/> account"
-msgstr "veut vous identifier de manière unique via votre compte <0/>"
+msgid "wants to access your account"
+msgstr "veut accéder à votre compte"
 
-#: src/components/sign-in-form.tsx
-msgid "Warning"
-msgstr "Avertissement"
+#: src/components/consent-form.tsx
+msgid "wants to uniquely identify you through your account"
+msgstr "veut vous identifier de manière unique via votre compte"
 
 #: src/components/sign-up-view.tsx
 msgid "We're so excited to have you join us!"
@@ -1373,9 +1635,18 @@ msgstr "Qu'est-ce que ça signifie ?"
 msgid "What is an Atmosphere Account?"
 msgstr "Qu'est-ce qu'un compte Atmosphère ?"
 
+#: src/routes/account/u/$accountId/devices.tsx
+msgid "Where your account is signed in. Sign out of anything you don't recognize."
+msgstr "Où votre compte est connecté. Déconnectez tout appareil que vous ne reconnaissez pas."
+
 #: src/routes/account/u/$accountId/apps.tsx
 msgid "Why is this time so recent?"
 msgstr "Pourquoi cette heure est-elle si récente ?"
+
+#: src/components/utils/scope-description.tsx
+msgctxt "SpaceAccess"
+msgid "Write"
+msgstr "Écriture"
 
 #: src/lib/api.ts
 msgid "Wrong identifier or password"
@@ -1418,13 +1689,18 @@ msgstr "Vous pouvez maintenant vous connecter avec votre nouvelle adresse email.
 msgid "You can now sign in with your new password."
 msgstr "Vous pouvez maintenant vous connecter avec votre nouveau mot de passe."
 
-#: src/components/reactivate-account-view.tsx
-msgid "You previously deactivated <0/>. You can reactivate your account to continue logging in. Your content (profile, posts, feeds, lists, etc.) will become visible again to other users."
-msgstr "Vous avez précédemment désactivé <0/>. Vous pouvez réactiver votre compte pour continuer à vous connecter. Votre contenu (profil, publications, feeds, listes, etc.) redeviendra visible pour les autres utilisateurs."
+#: src/components/feedback/retry-after-notice.tsx
+msgid "You can try again now."
+msgstr "Vous pouvez réessayer maintenant."
 
-#: src/components/reset-password-view.tsx
-msgid "You will receive an email with a \"reset code\". Enter that code here then enter your new password."
-msgstr "Vous recevrez un email avec un \"code de réinitialisation\". Saisissez ce code ici puis entrez votre nouveau mot de passe."
+#: src/data/email.ts
+msgid "You will no longer be prompted for a code to sign in."
+msgstr "Un code ne vous sera plus demandé pour vous connecter."
+
+#. placeholder {0}: domains[0]
+#: src/components/forms/fields/identifier-field.tsx
+msgid "you{0}"
+msgstr "vous{0}"
 
 #: src/components/sign-up-view.tsx
 msgid "Your account"
@@ -1450,17 +1726,15 @@ msgstr "Votre compte est actuellement désactivé."
 msgid "Your account is now deactivated."
 msgstr "Votre compte est maintenant désactivé."
 
-#: src/routes/account/u/$accountId/devices.tsx
-msgid "Your account is signed in on the devices listed below. If your account was compromised, sign out all devices, change your password, and check your connected <0>apps</0>."
-msgstr "Une session est ouverte sur les appareils listés ci-dessous. Si votre compte a été compromis, déconnectez tous les appareils, changez votre mot de passe et vérifiez vos <0>applications</0> connectées."
-
 #: src/data/account.ts
 msgid "Your account is visible again."
 msgstr "Votre compte est à nouveau visible."
 
 #: src/routes/account/u/$accountId/index.tsx
-msgid "Your Atmosphere account is hosted by <0/>."
-msgstr "Votre compte Atmosphère est hébergé chez <0/>."
+msgid "Your Atmosphere account\n"
+"is hosted by <0/>."
+msgstr "Votre compte Atmosphère\n"
+"est hébergé chez <0/>."
 
 #: src/components/deactivate-account-dialog.tsx
 msgid "Your content (profile, posts, feeds, lists, etc.) will be hidden from the Bluesky app and across the Atmosphere network."
@@ -1474,14 +1748,14 @@ msgstr "Votre adresse email a été mise à jour avec succès et doit être vér
 msgid "Your email address has been verified."
 msgstr "Votre adresse email a été vérifiée."
 
-#: src/routes/account/u/$accountId/manage.tsx
-msgid "Your email address needs to be verified."
-msgstr "Votre adresse email doit être vérifiée."
-
-#. placeholder {0}: segment ? ( <span className="text-foreground block break-all font-medium"> @{segment} {domain} </span> ) : ( <span className="block break-all"> @{exampleSegment} {domain} </span> )
-#: src/components/forms/fields/handle-field.tsx
+#. placeholder {0}: segment ? ( <span className="text-foreground block font-medium break-all"> @{segment} {domain} </span> ) : ( <span className="block break-all"> @{exampleSegment} {domain} </span> )
+#: src/components/forms/fields/new-handle-field.tsx
 msgid "Your full username will be: {0}"
 msgstr "Votre nom d'utilisateur complet sera : {0}"
+
+#: src/data/email.ts
+msgid "Your next login will require a code that is sent to your email address."
+msgstr "Votre prochaine connexion nécessitera un code envoyé à votre adresse email."
 
 #: src/components/reactivate-account-dialog.tsx
 msgid "Your profile, posts, feeds, and lists will become visible again across the Atmosphere network — that includes the Bluesky app and any other Atmosphere app you use with this account."
@@ -1499,6 +1773,6 @@ msgstr "Votre session a expiré. Veuillez vous reconnecter."
 msgid "Your username has been updated."
 msgstr "Votre nom d'utilisateur a été mis à jour."
 
-#: src/components/forms/fields/handle-field.tsx
+#: src/components/forms/fields/new-handle-field.tsx
 msgid "yourname"
 msgstr "votrenom"

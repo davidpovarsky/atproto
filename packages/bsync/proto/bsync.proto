@@ -3,6 +3,8 @@ syntax = "proto3";
 package bsync;
 option go_package = "./;bsync";
 
+import "google/protobuf/timestamp.proto";
+
 //
 // Sync
 //
@@ -56,15 +58,6 @@ message NotifOperation {
   optional bool priority = 3;
 }
 
-message AddNotifOperationRequest {
-  string actor_did = 1;
-  optional bool priority = 2;
-}
-
-message AddNotifOperationResponse {
-  NotifOperation operation = 1;
-}
-
 message ScanNotifOperationsRequest {
   string cursor = 1;
   int32 limit = 2;
@@ -90,6 +83,7 @@ message Operation {
   string key = 4;
   Method method = 5;
   bytes payload = 6;
+  google.protobuf.Timestamp created_at = 7;
 }
 
 message PutOperationRequest {
@@ -123,6 +117,13 @@ message DeleteOperationsByActorAndNamespaceResponse {
   int32 deleted_count = 1;
 }
 
+message FanoutNotificationSeenRequest {
+  string actor_did = 1;
+  google.protobuf.Timestamp timestamp = 2;
+}
+
+message FanoutNotificationSeenResponse {}
+
 
 // Ping
 message PingRequest {}
@@ -133,11 +134,11 @@ service Service {
   // Sync
   rpc AddMuteOperation(AddMuteOperationRequest) returns (AddMuteOperationResponse);
   rpc ScanMuteOperations(ScanMuteOperationsRequest) returns (ScanMuteOperationsResponse);
-  rpc AddNotifOperation(AddNotifOperationRequest) returns (AddNotifOperationResponse);
   rpc ScanNotifOperations(ScanNotifOperationsRequest) returns (ScanNotifOperationsResponse);
   rpc PutOperation(PutOperationRequest) returns (PutOperationResponse);
   rpc ScanOperations(ScanOperationsRequest) returns (ScanOperationsResponse);
   rpc DeleteOperationsByActorAndNamespace(DeleteOperationsByActorAndNamespaceRequest) returns (DeleteOperationsByActorAndNamespaceResponse);
+  rpc FanoutNotificationSeen(FanoutNotificationSeenRequest) returns (FanoutNotificationSeenResponse);
   // Ping
   rpc Ping(PingRequest) returns (PingResponse);
 }

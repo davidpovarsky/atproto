@@ -1,3 +1,4 @@
+import { createHmac, randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -6,7 +7,8 @@ import { beforeAll, describe, expect, it, test } from 'vitest'
 import type { Database } from '@atproto/bsky'
 import { type Keypair, P256Keypair, Secp256k1Keypair } from '@atproto/crypto'
 import { AuthRequiredError, createServiceJwt } from '@atproto/xrpc-server'
-import { AuthVerifier } from '../../packages/bsky/dist/auth-verifier.js'
+import { AuthVerifier } from '../../packages/bsky/dist/auth/verifier.js'
+import { createChatAuthenticator } from './chat-auth.ts'
 import { type AuthenticateChatRequest, createChatRouter } from './chat.ts'
 
 const DID_A = 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa'
@@ -15,6 +17,7 @@ const DID_C = 'did:plc:cccccccccccccccccccccccc'
 const CHAT_DID = 'did:web:appview.example.test'
 const CONVO_AB = 'convo-ab'
 const keys = new Map<string, Keypair>()
+const bsgSecret = randomBytes(32)
 let wrongKey: Keypair
 let ownDid: `did:key:${string}`
 
@@ -47,6 +50,7 @@ function makeVerifier(): AuthVerifier {
     alternateAudienceDids: [CHAT_DID],
     modServiceDid: ownDid,
     adminPasses: [],
+    bsgJwtSecret: bsgSecret,
   })
 }
 
@@ -66,10 +70,37 @@ async function makeToken(
   })
 }
 
+function makeBsgToken(
+  lxm: string,
+  scopes: string[],
+  claims: Record<string, unknown> = {},
+): string {
+  const header = Buffer.from(
+    JSON.stringify({ alg: 'HS256', typ: 'bsg+jwt' }),
+  ).toString('base64url')
+  const payload = Buffer.from(
+    JSON.stringify({
+      iss: 'bsg',
+      aud: 'bsky',
+      sub: DID_A,
+      scopes,
+      lxm,
+      exp: Math.floor(Date.now() / 1000) + 60,
+      ...claims,
+    }),
+  ).toString('base64url')
+  const unsigned = `${header}.${payload}`
+  const signature = createHmac('sha256', bsgSecret)
+    .update(unsigned)
+    .digest('base64url')
+  return `${unsigned}.${signature}`
+}
+
 type QueryCall = { sql: string; params: unknown[] }
 
 type FixtureOptions = {
   active?: boolean
+  deleted?: boolean
   policy?: Partial<{
     callerActive: boolean
     recipientActive: boolean
@@ -78,16 +109,26 @@ type FixtureOptions = {
     declaration: string | null
     declarationTakedown: string | null
     convoId: string | null
+    recipientStatus: 'request' | 'accepted' | null
   }>
 }
 
 function makePool(options: FixtureOptions = {}) {
   const queries: QueryCall[] = []
   const pool = {
+    async connect() {
+      return { query: pool.query.bind(pool), release() {} }
+    },
     query(sql: string, params: unknown[] = []) {
       queries.push({ sql, params })
       let rows: Record<string, unknown>[] = []
-      if (sql.includes('AS "callerActive"')) {
+      if (sql.startsWith('SELECT 1 FROM torah_appview.chat_deleted_account')) {
+        rows = options.deleted ? [{ deleted: 1 }] : []
+      } else if (sql.includes('SELECT rev FROM torah_appview.chat_log_head')) {
+        rows = [{ rev: '3333333333333' }]
+      } else if (sql.startsWith('UPDATE torah_appview.chat_log_head')) {
+        rows = [{ rev: params[0] }]
+      } else if (sql.includes('AS "callerActive"')) {
         rows = [
           {
             callerActive: true,
@@ -97,14 +138,16 @@ function makePool(options: FixtureOptions = {}) {
             declaration: JSON.stringify({ allowIncoming: 'all' }),
             declarationTakedown: null,
             convoId: CONVO_AB,
+            recipientStatus: 'accepted',
             ...options.policy,
           },
         ]
       } else if (sql.includes('SELECT 1 FROM torah_appview.actor')) {
-        rows = options.active === false ? [] : [{ active: 1 }]
+        rows =
+          options.active === false || options.deleted ? [] : [{ active: 1 }]
       } else if (sql.startsWith('SELECT did FROM torah_appview.chat_member')) {
         rows = params[0] === CONVO_AB ? [{ did: DID_A }, { did: DID_B }] : []
-      } else if (sql.includes('SELECT 1 FROM torah_appview.chat_member')) {
+      } else if (sql.startsWith('SELECT 1 FROM torah_appview.chat_member')) {
         if (
           params[0] === CONVO_AB &&
           [DID_A, DID_B].includes(String(params[1]))
@@ -113,8 +156,8 @@ function makePool(options: FixtureOptions = {}) {
         }
       } else if (sql.includes('WITH saved_convo AS')) {
         rows = [{ id: params[0] }]
-      } else if (sql.includes('SELECT c.id FROM torah_appview.chat_convo c')) {
-        rows = [{ id: CONVO_AB }]
+      } else if (sql.includes('FROM torah_appview.chat_convo c')) {
+        rows = params[6] === 'request' ? [] : [{ id: CONVO_AB }]
       } else if (sql.includes('SELECT id, rev, created_at')) {
         rows = [
           {
@@ -129,6 +172,7 @@ function makePool(options: FixtureOptions = {}) {
           did,
           last_read_message_id: null,
           muted: false,
+          status: 'accepted',
         }))
       } else if (sql.includes('SELECT did, handle')) {
         rows = [{ did: params[0], handle: 'fixture.test' }]
@@ -163,11 +207,7 @@ async function startFixture(
   app.use(
     createChatRouter(
       { pool },
-      authenticate ??
-        (async (req) => {
-          const { credentials } = await verifier.standard({ req })
-          return credentials.iss
-        }),
+      authenticate ?? createChatAuthenticator(verifier),
     ),
   )
   app.get('/xrpc/app.bsky.actor.getProfile', (_req, res) =>
@@ -207,15 +247,25 @@ async function startFixture(
 const chatRoutes = [
   { method: 'GET', nsid: 'chat.bsky.actor.getStatus' },
   { method: 'GET', nsid: 'chat.bsky.actor.exportAccountData' },
+  { method: 'POST', nsid: 'chat.bsky.actor.deleteAccount' },
+  { method: 'GET', nsid: 'chat.bsky.notification.getPreferences' },
+  { method: 'POST', nsid: 'chat.bsky.notification.putPreferences' },
   { method: 'GET', nsid: 'chat.bsky.actor.getActorMetadata' },
   { method: 'GET', nsid: 'chat.bsky.convo.getConvoForMembers' },
   { method: 'POST', nsid: 'chat.bsky.convo.getConvoForMembers' },
   { method: 'GET', nsid: 'chat.bsky.convo.getConvo' },
   { method: 'GET', nsid: 'chat.bsky.convo.listConvos' },
+  { method: 'GET', nsid: 'chat.bsky.convo.listConvoRequests' },
+  { method: 'POST', nsid: 'chat.bsky.convo.acceptConvo' },
   { method: 'GET', nsid: 'chat.bsky.convo.getMessages' },
   { method: 'POST', nsid: 'chat.bsky.convo.sendMessage' },
   { method: 'POST', nsid: 'chat.bsky.convo.sendMessageBatch' },
   { method: 'POST', nsid: 'chat.bsky.convo.updateRead' },
+  { method: 'GET', nsid: 'chat.bsky.convo.getConvoMembers' },
+  { method: 'POST', nsid: 'chat.bsky.convo.updateAllRead' },
+  { method: 'POST', nsid: 'chat.bsky.convo.deleteMessageForSelf' },
+  { method: 'POST', nsid: 'chat.bsky.convo.addReaction' },
+  { method: 'POST', nsid: 'chat.bsky.convo.removeReaction' },
   { method: 'GET', nsid: 'chat.bsky.convo.getLog' },
   { method: 'GET', nsid: 'chat.bsky.convo.getUnreadCounts' },
   { method: 'GET', nsid: 'chat.bsky.convo.getConvoAvailability' },
@@ -225,6 +275,28 @@ const chatRoutes = [
 ]
 
 describe('chat authentication boundary', () => {
+  it('denies a deleted chat account with otherwise valid service authentication', async () => {
+    await using fixture = await startFixture(undefined, { deleted: true })
+    const nsid = 'chat.bsky.convo.getLog'
+    const response = await fixture.request(
+      'GET',
+      `/xrpc/${nsid}`,
+      await makeToken(DID_A, nsid),
+    )
+    expect(response.status).toBe(403)
+    expect(response.body.error).toBe('AccountDeleted')
+    expect(fixture.queries).toHaveLength(1)
+    const statusNsid = 'chat.bsky.actor.getStatus'
+    expect(
+      (
+        await fixture.request(
+          'GET',
+          `/xrpc/${statusNsid}`,
+          await makeToken(DID_A, statusNsid),
+        )
+      ).body.chatDisabled,
+    ).toBe(true)
+  })
   it('requires an authentication callback at construction', () => {
     const { pool } = makePool()
     expect(() => {
@@ -328,7 +400,7 @@ describe('chat authentication boundary', () => {
       await fixture.request('GET', '/xrpc/chat.bsky.convo.getLog', token),
     ).toEqual({
       status: 200,
-      body: { logs: [] },
+      body: { cursor: '2222222222222', logs: [] },
     })
   })
 
@@ -341,6 +413,89 @@ describe('chat authentication boundary', () => {
       (await fixture.request('GET', '/xrpc/chat.bsky.convo.getLog', token))
         .status,
     ).toBe(200)
+  })
+
+  test.each([
+    {
+      method: 'GET',
+      nsid: 'chat.bsky.convo.getLog',
+      scopes: ['read'],
+      expected: 200,
+    },
+    {
+      method: 'GET',
+      nsid: 'chat.bsky.convo.getLog',
+      scopes: ['write:service'],
+      expected: 403,
+    },
+    {
+      method: 'POST',
+      nsid: 'chat.bsky.convo.muteConvo',
+      scopes: ['read'],
+      expected: 403,
+    },
+    {
+      method: 'POST',
+      nsid: 'chat.bsky.convo.muteConvo',
+      scopes: ['write:service'],
+      expected: 200,
+    },
+  ])(
+    '$method $nsid checks the corresponding BSG scope $scopes',
+    async ({ method, nsid, scopes, expected }) => {
+      await using fixture = await startFixture()
+      const token = makeBsgToken(nsid, scopes)
+      const response = await fixture.request(
+        method,
+        `/xrpc/${nsid}`,
+        token,
+        method === 'POST' ? { convoId: CONVO_AB } : undefined,
+      )
+      expect(response.status).toBe(expected)
+      if (expected !== 200) expect(fixture.queries).toHaveLength(0)
+    },
+  )
+
+  test.each([
+    { note: 'anonymous gateway token', claims: { sub: undefined } },
+    {
+      note: 'wrong gateway method',
+      claims: { lxm: 'chat.bsky.convo.sendMessage' },
+    },
+  ])('$note cannot access account chat', async ({ claims }) => {
+    await using fixture = await startFixture()
+    const token = makeBsgToken('chat.bsky.convo.getLog', ['read'], claims)
+    expect(
+      (await fixture.request('GET', '/xrpc/chat.bsky.convo.getLog', token))
+        .status,
+    ).toBe(401)
+    expect(fixture.queries).toHaveLength(0)
+  })
+
+  it('keeps the account-only issuer boundary for method-bound labeler tokens', async () => {
+    await using fixture = await startFixture()
+    const token = await makeToken(
+      `${DID_A}#atproto_labeler`,
+      'chat.bsky.convo.getLog',
+    )
+    expect(
+      (await fixture.request('GET', '/xrpc/chat.bsky.convo.getLog', token))
+        .status,
+    ).toBe(401)
+    expect(fixture.queries).toHaveLength(0)
+  })
+
+  it('rejects a gateway wrapper whose preserved service token names another account', async () => {
+    await using fixture = await startFixture()
+    const serviceToken = await makeToken(DID_B, 'chat.bsky.convo.getLog')
+    const token = makeBsgToken('chat.bsky.convo.getLog', ['read'], {
+      service_auth: serviceToken,
+    })
+    expect(
+      (await fixture.request('GET', '/xrpc/chat.bsky.convo.getLog', token))
+        .status,
+    ).toBe(401)
+    expect(fixture.queries).toHaveLength(0)
   })
 
   it('rejects a labeler service issuer even when standard auth accepts its legacy method-less token', async () => {
@@ -389,6 +544,15 @@ it('does not classify an unrelated verifier TypeError as invalid credentials', a
   })
   expect(fixture.queries).toHaveLength(0)
 })
+
+function expectOnlyAccountStatusQuery(queries: QueryCall[]) {
+  expect(queries).toEqual([
+    {
+      sql: 'SELECT 1 FROM torah_appview.chat_deleted_account WHERE did = $1',
+      params: [DID_A],
+    },
+  ])
+}
 
 describe('chat membership and read state', () => {
   test.each([
@@ -537,7 +701,11 @@ describe('chat membership and read state', () => {
         status: 200,
         body: { unreadAcceptedConvos: 1, unreadRequestConvos: 0 },
       })
-      expect(fixture.queries[0].params).toEqual([DID_A, expected])
+      expect(
+        fixture.queries.find(({ sql }) =>
+          sql.includes('AS "unreadAcceptedConvos"'),
+        )?.params,
+      ).toEqual([DID_A, expected])
     },
   )
 
@@ -550,7 +718,7 @@ describe('chat membership and read state', () => {
       token,
     )
     expect(response.status).toBe(400)
-    expect(fixture.queries).toHaveLength(0)
+    expectOnlyAccountStatusQuery(fixture.queries)
   })
 })
 
@@ -621,19 +789,25 @@ describe('direct chat availability and enforcement', () => {
       note: 'too many entries',
       members: Array.from({ length: 11 }, () => DID_B),
     },
-  ])('$note is rejected before a database query', async ({ members }) => {
-    await using fixture = await startFixture()
-    const query = new URLSearchParams()
-    for (const did of members) query.append('members', did)
-    const token = await makeToken(DID_A, 'chat.bsky.convo.getConvoAvailability')
-    const response = await fixture.request(
-      'GET',
-      `/xrpc/chat.bsky.convo.getConvoAvailability?${query}`,
-      token,
-    )
-    expect(response.status).toBe(400)
-    expect(fixture.queries).toHaveLength(0)
-  })
+  ])(
+    '$note is rejected before accessing conversation data',
+    async ({ members }) => {
+      await using fixture = await startFixture()
+      const query = new URLSearchParams()
+      for (const did of members) query.append('members', did)
+      const token = await makeToken(
+        DID_A,
+        'chat.bsky.convo.getConvoAvailability',
+      )
+      const response = await fixture.request(
+        'GET',
+        `/xrpc/chat.bsky.convo.getConvoAvailability?${query}`,
+        token,
+      )
+      expect(response.status).toBe(400)
+      expectOnlyAccountStatusQuery(fixture.queries)
+    },
+  )
 
   test.each(['GET', 'POST'])(
     '%s creation cannot bypass the recipient declaration',
@@ -705,7 +879,7 @@ describe('direct chat availability and enforcement', () => {
   })
 })
 
-describe('accepted-only legacy conversation lists', () => {
+describe('legacy accepted conversation lists', () => {
   it('returns an empty request list without duplicating accepted conversations', async () => {
     await using fixture = await startFixture()
     const token = await makeToken(DID_A, 'chat.bsky.convo.listConvos')
@@ -715,7 +889,14 @@ describe('accepted-only legacy conversation lists', () => {
       token,
     )
     expect(response).toEqual({ status: 200, body: { convos: [] } })
-    expect(fixture.queries).toHaveLength(0)
+    expect(
+      fixture.queries.find(({ sql }) =>
+        sql.includes('FROM torah_appview.chat_convo c'),
+      )?.params[6],
+    ).toBe('request')
+    expect(
+      fixture.queries.some(({ sql }) => /^(INSERT|UPDATE|DELETE)/.test(sql)),
+    ).toBe(false)
   })
 
   test.each(['', '?status=accepted'])(
@@ -742,7 +923,7 @@ describe('accepted-only legacy conversation lists', () => {
     '?limit=101',
     '?limit=not-a-number',
   ])(
-    'invalid list query %s is rejected before database access',
+    'invalid list query %s is rejected before accessing conversation data',
     async (query) => {
       await using fixture = await startFixture()
       const token = await makeToken(DID_A, 'chat.bsky.convo.listConvos')
@@ -752,7 +933,7 @@ describe('accepted-only legacy conversation lists', () => {
         token,
       )
       expect(response.status).toBe(400)
-      expect(fixture.queries).toHaveLength(0)
+      expectOnlyAccountStatusQuery(fixture.queries)
     },
   )
   test.each(['direct', 'group'] as const)(
@@ -766,7 +947,11 @@ describe('accepted-only legacy conversation lists', () => {
         token,
       )
       expect(response.status).toBe(200)
-      expect(fixture.queries[0].params).toEqual([DID_A, 10, kind])
+      expect(
+        fixture.queries.find(({ sql }) =>
+          sql.includes('FROM torah_appview.chat_convo c'),
+        )?.params,
+      ).toEqual([DID_A, 11, kind, null, null, false, 'accepted', false])
     },
   )
 })

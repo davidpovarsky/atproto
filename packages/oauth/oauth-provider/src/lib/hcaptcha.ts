@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { scrypt } from 'node:crypto'
 import { z } from 'zod'
 import {
   type Fetch,
@@ -115,12 +115,6 @@ export const hcaptchaVerifyResultSchema = z.object({
 
 export type HcaptchaVerifyResult = z.infer<typeof hcaptchaVerifyResultSchema>
 
-export type HcaptchaClientTokens = {
-  hashedIp: string
-  hashedHandle: string
-  hashedUserAgent?: string
-}
-
 const fetchSuccessHandler = pipe(
   fetchOkProcessor(),
   fetchJsonProcessor(),
@@ -138,30 +132,32 @@ export class HCaptchaClient {
   }
 
   public async verify(
-    behaviorType: 'login' | 'signup',
     response: string,
     remoteip: string,
-    clientTokens: HcaptchaClientTokens,
+    behaviorType?: 'login' | 'signup',
+    clientTokens?: Record<string, string>,
   ) {
+    const body = new URLSearchParams({
+      secret: this.config.secretKey,
+      sitekey: this.config.siteKey,
+      response,
+      remoteip,
+    })
+    if (behaviorType) body.set('behavior_type', behaviorType)
+    if (clientTokens) body.set('client_tokens', JSON.stringify(clientTokens))
+
     return this.fetch('https://api.hcaptcha.com/siteverify', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',
       },
-      body: new URLSearchParams({
-        secret: this.config.secretKey,
-        sitekey: this.config.siteKey,
-        behavior_type: behaviorType,
-        response,
-        remoteip,
-        client_tokens: JSON.stringify(clientTokens),
-      }).toString(),
+      body: body.toString(),
     }).then(fetchSuccessHandler)
   }
 
   public checkVerifyResult(
     result: HcaptchaVerifyResult,
-    tokens: HcaptchaClientTokens,
+    tokens?: Record<string, string>,
   ): void {
     const { success, score } = result
 
@@ -197,30 +193,33 @@ export class HCaptchaClient {
     }
   }
 
-  public buildClientTokens(
-    remoteip: string,
-    handle: string,
-    userAgent?: string,
-  ): HcaptchaClientTokens {
-    return {
-      hashedIp: this.hashToken(remoteip),
-      hashedHandle: this.hashToken(handle),
-      hashedUserAgent: userAgent ? this.hashToken(userAgent) : undefined,
-    }
-  }
-
-  protected hashToken(value: string) {
-    const hash = createHash('sha256')
-    hash.update(this.config.tokenSalt)
-    hash.update(value)
-    return hash.digest().toString('base64')
+  public async hashToken(value: string): Promise<string> {
+    return new Promise<string>((resolve, reject) => {
+      // @NOTE This used to be implemented as sha256("<salt><value>"), which
+      // resulted in a 32-byte derived key, hence the length parameter 32 in
+      // scrypt.
+      scrypt(
+        value,
+        this.config.tokenSalt,
+        32,
+        {
+          // @NOTE we use a small cost to reduce CPU usage during hashing. Since
+          // we are not hashing passwords, a lower cost is acceptable.
+          cost: 1024, // defaults to 16384 (must be power of 2)
+        },
+        (err, derivedKey) => {
+          if (err) reject(err)
+          else resolve(derivedKey.toString('base64'))
+        },
+      )
+    })
   }
 }
 
 export class HCaptchaVerifyError extends Error {
   constructor(
     readonly result: HcaptchaVerifyResult,
-    readonly tokens: HcaptchaClientTokens,
+    readonly tokens?: Record<string, string>,
     message?: string,
   ) {
     super(message)

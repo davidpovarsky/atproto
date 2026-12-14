@@ -1,11 +1,12 @@
 import { once } from 'node:events'
+import { Timestamp } from '@bufbuild/protobuf'
 import type { ServiceImpl } from '@connectrpc/connect'
 import type { AppContext } from '../context.js'
 import { createOperationChannel } from '../db/schema/operation.js'
 import type { Service } from '../proto/bsync_connect.js'
 import { ScanOperationsResponse } from '../proto/bsync_pb.js'
 import { authWithApiKey } from './auth.js'
-import { combineSignals, validCursor } from './util.js'
+import { combinedSignals, validCursor } from './util.js'
 
 export default (ctx: AppContext): Partial<ServiceImpl<typeof Service>> => ({
   async scanOperations(req, handlerCtx) {
@@ -13,13 +14,16 @@ export default (ctx: AppContext): Partial<ServiceImpl<typeof Service>> => ({
     const { db, events } = ctx
     const limit = req.limit || 1000
     const cursor = validCursor(req.cursor)
-    const nextOpPromise = once(events, createOperationChannel, {
-      signal: combineSignals(
-        ctx.shutdown,
-        AbortSignal.timeout(ctx.cfg.service.longPollTimeoutMs),
-      ),
-    })
-    nextOpPromise.catch(() => null) // ensure timeout is always handled
+
+    using signal = combinedSignals(
+      ctx.shutdown,
+      AbortSignal.timeout(ctx.cfg.service.longPollTimeoutMs),
+    )
+
+    const nextOpPromise = once(events, createOperationChannel, { signal })
+
+    // awaited later
+    void nextOpPromise.catch(() => null)
 
     const nextOpPageQb = db.db
       .selectFrom('operation')
@@ -35,7 +39,8 @@ export default (ctx: AppContext): Partial<ServiceImpl<typeof Service>> => ({
       try {
         await nextOpPromise
       } catch (err) {
-        ctx.shutdown.throwIfAborted()
+        if (ctx.shutdown.aborted) throw err
+
         return new ScanOperationsResponse({
           operations: [],
           cursor: req.cursor,
@@ -60,6 +65,7 @@ export default (ctx: AppContext): Partial<ServiceImpl<typeof Service>> => ({
         key: op.key,
         method: op.method,
         payload: op.payload,
+        createdAt: Timestamp.fromDate(op.createdAt),
       })),
       cursor: lastOp.id.toString(),
     })

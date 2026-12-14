@@ -10,6 +10,14 @@ on:
       - codex/torah-social-runtime-repair
     paths:
       - services/torah-appview/**
+      - packages/bsky/src/data-plane/server/routes/search.ts
+      - packages/bsky/tests/local-actor-search.test.ts
+      - packages/bsky/src/data-plane/server/subscription*.ts
+      - packages/bsky/src/data-plane/server/indexing/**
+      - packages/bsky/tests/durable-subscription.test.ts
+      - packages/bsky/tests/_durable-source.test.ts
+      - packages/bsky/tests/_durable-worker.ts
+      - packages/sync/src/firehose/index.ts
       - pnpm-lock.yaml
       - .github/workflows/torah-appview.yml
   workflow_dispatch:
@@ -41,15 +49,19 @@ jobs:
       NODE_OPTIONS: --max-old-space-size=6144
       PUPPETEER_SKIP_DOWNLOAD: 'true'
       TORAH_CHAT_TEST_DATABASE_URL: postgres://torah_chat_test:torah_chat_test@127.0.0.1:5432/torah_chat_test
+      TORAH_CHAT_EVENTS_TEST_DATABASE_URL: postgres://torah_chat_test:torah_chat_test@127.0.0.1:5432/torah_chat_events_test
+      TORAH_APPVIEW_RUNTIME_TEST_DATABASE_URL: postgres://torah_chat_test:torah_chat_test@127.0.0.1:5432/torah_appview_runtime_test
+      TORAH_REPORT_TEST_DATABASE_URL: postgres://torah_chat_test:torah_chat_test@127.0.0.1:5432/torah_report_test
+      TORAH_INBOX_TEST_DATABASE_URL: postgres://torah_chat_test:torah_chat_test@127.0.0.1:5432/torah_inbox_test
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1
         with:
-          version: 11.11.0
+          version: 12.16.1
           run_install: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
-          node-version: 24.22.1
+          node-version: 24.22.2
           cache: pnpm
       - name: Install exact workspace dependencies
         run: pnpm install --frozen-lockfile
@@ -60,12 +72,48 @@ jobs:
       - name: Typecheck service and regression tests
         working-directory: services/torah-appview
         run: pnpm run verify:types
-      - name: Verify authentication, membership and real unread-count SQL
+      - name: Create separate synthetic databases for events and runtime
+        working-directory: services/torah-appview
+        run: |
+          node --input-type=module <<'NODE'
+          import pg from 'pg'
+          const client = new pg.Client({ connectionString: process.env.TORAH_CHAT_TEST_DATABASE_URL })
+          await client.connect()
+          try {
+            await client.query('CREATE DATABASE torah_chat_events_test')
+            await client.query('CREATE DATABASE torah_appview_runtime_test')
+            await client.query('CREATE DATABASE torah_report_test')
+            await client.query('CREATE DATABASE torah_inbox_test')
+          } finally {
+            await client.end()
+          }
+          NODE
+      - name: Verify authentication, pagination, real SQL and service startup
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p artifacts
           pnpm --dir services/torah-appview exec vitest run --reporter=default --reporter=junit --outputFile.junit=../../artifacts/chat-junit.xml 2>&1 | tee artifacts/torah-chat-tests.log
+      - name: Verify local actor search with an isolated SQL fixture
+        shell: bash
+        env:
+          DEV_INFRA: 'off'
+          DB_POSTGRES_URL: postgres://torah_chat_test:torah_chat_test@127.0.0.1:5432/postgres
+          DEV_INFRA_DB_PREFIX: torah_actor_search
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          pnpm --dir packages/bsky exec vitest run --project=integration tests/local-actor-search.test.ts --maxWorkers=1 --reporter=default --reporter=junit --outputFile.junit=../../artifacts/actor-search-junit.xml 2>&1 | tee artifacts/torah-actor-search-tests.log
+      - name: Verify durable repository checkpoint and recovery
+        shell: bash
+        env:
+          DEV_INFRA: 'off'
+          DB_POSTGRES_URL: postgres://torah_chat_test:torah_chat_test@127.0.0.1:5432/postgres
+          DEV_INFRA_DB_PREFIX: torah_durable_subscription
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          pnpm --dir packages/bsky exec vitest run --project=integration tests/durable-subscription.test.ts --maxWorkers=1 --reporter=default --reporter=junit --outputFile.junit=../../artifacts/repository-recovery-junit.xml 2>&1 | tee artifacts/torah-repository-recovery-tests.log
       - name: Upload actual chat test evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

@@ -49,7 +49,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           cache: pnpm
-          node-version-file: '.nvmrc'
+          node-version-file: package.json
           registry-url: 'https://registry.npmjs.org'
       - name: Live Activity · refresh
         uses: davidpovarsky/github-automation/live-refresh@main
@@ -71,10 +71,10 @@ jobs:
           token: ${{ secrets.NOTIFY_DEVICE_TOKEN }}
           github_token: ${{ github.token }}
       - name: Publish
-        uses: changesets/action@v1
+        uses: changesets/action@v2
         id: changesets
         with:
-          publish: pnpm run publish:ci
-          version: pnpm run version-packages
-          commit: 'Version packages'
-          title: 'Version packages'
+          publish-script: pnpm run publish-script
+          version-script: pnpm run version-script
+          commit-message: 'Version packages'
+          pr-title: 'Version packages'

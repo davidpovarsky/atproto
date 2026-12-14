@@ -1,4 +1,20 @@
+import { CID } from 'multiformats/cid'
 import { z } from 'zod'
+import { MAX_CID_STRING_LENGTH } from '@atproto/lex-data'
+
+/**
+ * Length-bounded wrapper around `CID.parse()`.
+ *
+ * @throws if the input is not a valid CID string or is too long to be one.
+ */
+export function parseCidString(input: string): CID {
+  if (input.length > MAX_CID_STRING_LENGTH) {
+    throw new Error(
+      `CID string too long (${input.length} > ${MAX_CID_STRING_LENGTH})`,
+    )
+  }
+  return CID.parse(input)
+}
 
 export function toLexUri(str: string, baseUri?: string): string {
   if (str.split('#').length > 2) {
