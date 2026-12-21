@@ -1,5 +1,74 @@
 # AT Protocol · חבילות ושירותים
 
+<!-- code-atlas-live-sync-20261221 -->
+## קטלוג חי לענף הנוכחי (`main`)
+
+- **מאגר:** `davidpovarsky/atproto` · **ענף:** `main` · **בסיס מסונכרן:** `3ff99b6a587d` · **תאריך סנכרון:** `2026-12-21`
+- **סה״כ נתיבים במעקב (אחרי ניקיון):** `3,374` · **תיקיות קוד:** `362`
+- **קבצי הקטלוג החי:** [תיקיות מימוש](.github/code-atlas/current/MODULES.md) · [עץ מלא](.github/code-atlas/current/TREE.txt) · [מפתח נתיבים](.github/code-atlas/current/paths.tsv) · [הצהרות קוד](.github/code-atlas/current/symbols.tsv)
+- **כללי נקיות וראיות:** [`EVIDENCE_ARCHIVE.md`](EVIDENCE_ARCHIVE.md) · [`.github/workflows/evidence-hygiene-guard.yml`](.github/workflows/evidence-hygiene-guard.yml)
+
+### עץ ברמה העליונה (main)
+
+```text
+  .agents/  (15)
+  .changeset/  (30)
+  .claude/  (3)
+  .dockerignore
+  .gitattributes
+  .github/  (22)
+  .gitignore
+  .mcp.json
+  .npmrc
+  .nvmrc
+  .prettierignore
+  .vscode/  (2)
+  .zed/  (2)
+  AGENTS.md
+  CLAUDE.md
+  CODE_ATLAS.md
+  CONTRIBUTING.md
+  CONTRIBUTORS.md
+  EVIDENCE_ARCHIVE.md
+  LICENSE-APACHE.txt
+  LICENSE-MIT.txt
+  LICENSE.txt
+  Makefile
+  PROJECT_BOARD.md
+  README.md
+  SECURITY.md
+  STYLE_GUIDE.md
+  eslint.config.js
+  interop-test-files/  (24)
+  jest.config.cjs
+  jest.varint-shim.cjs
+  lexicons/  (404)
+  package.json
+  packages/  (2809)
+  pnpm-lock.yaml
+  pnpm-workspace.yaml
+  prettier.config.js
+  scripts/  (1)
+  services/  (23)
+  tsconfig/  (9)
+  tsconfig.json
+  vitest.config.ts
+```
+
+### התפלגות נתיבים (main)
+
+| סוג משוער | כמות | דוגמאות |
+|---|---:|---|
+| שירותים וליבה | 760 | `lexicons/app/bsky/authManageLabelerService.json` · `lexicons/app/bsky/labeler/getServices.json` |
+| מימוש | 753 | `eslint.config.js` · `jest.config.cjs` |
+| משאבים ונכסים | 589 | `.changeset/config.json` · `.claude/.gitignore` |
+| בדיקות | 503 | `packages/api/src/age-assurance.test.ts` · `packages/api/tests/atp-agent.test.ts` |
+| מודלים וחוזים | 270 | `lexicons/com/atproto/identity/defs.json` · `lexicons/com/atproto/identity/getRecommendedDidCredentials.json` |
+| מסכים וממשק | 215 | `lexicons/app/bsky/authViewAll.json` · `lexicons/app/bsky/embed/getEmbedExternalView.json` |
+| תיעוד | 191 | `.agents/skills/lex-client/SKILL.md` · `.agents/skills/lex-data/SKILL.md` |
+| בנייה וכלים | 93 | `.github/ISSUE_TEMPLATE/bug_report.md` · `.github/ISSUE_TEMPLATE/config.yml` |
+<!-- /code-atlas-live-sync-20261221 -->
+
 [תיקיות מימוש](.github/code-atlas/MODULES.md) · [עץ מלא](.github/code-atlas/TREE.txt) · [מפתח נתיבים](.github/code-atlas/paths.tsv) · [הצהרות נבחרות](.github/code-atlas/symbols.tsv)
 
 **בחירת גרסה** · המדריך להלן מתייחס לענף ברירת המחדל `main`. לפני עריכה השוו את ענף העבודה ואת מזהה הגרסה. המפה מתעדת את מבנה הפרויקט ואינה מעניקה הרשאות כתיבה.
