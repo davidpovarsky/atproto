@@ -44,9 +44,10 @@ export interface ServerConfigValues {
   publicUrl?: string
   serverDid: DidString
   alternateAudienceDids: DidString[]
-  entrywayJwtPublicKeyHex?: string
   bsgJwtSecret?: string
   internalServiceSecrets?: Record<string, string>
+  authDisableAnonymous?: boolean
+  authDisableService?: boolean
   liveNowConfig?: LiveNowConfig
   // external services
   etcdHosts: string[]
@@ -110,7 +111,6 @@ export interface ServerConfigValues {
   handleResolveNameservers?: string[]
   // moderation and administration
   modServiceDid: DidString
-  adminPasswords: string[]
   labelsFromIssuerDids?: DidString[]
   indexedAtEpoch?: Date
   postViewCountsStartAt?: Date
@@ -176,8 +176,6 @@ export class ServerConfig {
     const didPlcUrl = process.env.BSKY_DID_PLC_URL || 'http://localhost:2582'
     const alternateAudienceDids = envList(process.env.BSKY_ALT_AUDIENCE_DIDS)
     assert(alternateAudienceDids.every(isDidString))
-    const entrywayJwtPublicKeyHex =
-      process.env.BSKY_ENTRYWAY_JWT_PUBLIC_KEY_HEX || undefined
     const bsgJwtSecret = process.env.BSKY_BSG_JWT_SECRET || undefined
     const internalServiceSecrets = process.env.BSKY_INTERNAL_SERVICE_SECRETS
       ? (JSON.parse(process.env.BSKY_INTERNAL_SERVICE_SECRETS) as Record<
@@ -195,6 +193,9 @@ export class ServerConfig {
         `BSKY_INTERNAL_SERVICE_SECRETS secret for ${name} must be generated from at least 32 random bytes (minimum key length: 32 bytes)`,
       )
     }
+    const authDisableAnonymous =
+      process.env.BSKY_AUTH_DISABLE_ANONYMOUS === 'true'
+    const authDisableService = process.env.BSKY_AUTH_DISABLE_SERVICE === 'true'
     let liveNowConfig: LiveNowConfig | undefined
     if (process.env.BSKY_LIVE_NOW_CONFIG) {
       try {
@@ -312,9 +313,6 @@ export class ServerConfig {
         `invalid hostname in BSKY_BLOB_REDIRECT_DOWNSTREAM_HOSTNAMES: ${hostname}`,
       )
     }
-    const adminPasswords = envList(
-      process.env.BSKY_ADMIN_PASSWORDS || process.env.BSKY_ADMIN_PASSWORD,
-    )
     const modServiceDid = process.env.MOD_SERVICE_DID
     assert(modServiceDid != null && isDidString(modServiceDid))
 
@@ -487,9 +485,10 @@ export class ServerConfig {
       publicUrl,
       serverDid,
       alternateAudienceDids,
-      entrywayJwtPublicKeyHex,
       bsgJwtSecret,
       internalServiceSecrets,
+      authDisableAnonymous,
+      authDisableService,
       liveNowConfig,
       etcdHosts,
       dataplaneUrls,
@@ -533,7 +532,6 @@ export class ServerConfig {
       blobRateLimitBypassKey,
       blobRateLimitBypassHostname,
       blobRedirectDownstreamHostnames,
-      adminPasswords,
       modServiceDid,
       eventProxyTrackingEndpoint,
       growthBookApiHost,
@@ -607,16 +605,20 @@ export class ServerConfig {
     return this.cfg.alternateAudienceDids
   }
 
-  get entrywayJwtPublicKeyHex() {
-    return this.cfg.entrywayJwtPublicKeyHex
-  }
-
   get bsgJwtSecret() {
     return this.cfg.bsgJwtSecret
   }
 
   get internalServiceSecrets() {
     return this.cfg.internalServiceSecrets
+  }
+
+  get authDisableAnonymous() {
+    return !!this.cfg.authDisableAnonymous
+  }
+
+  get authDisableService() {
+    return !!this.cfg.authDisableService
   }
 
   get liveNowConfig() {
@@ -774,10 +776,6 @@ export class ServerConfig {
 
   get handleResolveNameservers() {
     return this.cfg.handleResolveNameservers
-  }
-
-  get adminPasswords() {
-    return this.cfg.adminPasswords
   }
 
   get modServiceDid() {

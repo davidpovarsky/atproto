@@ -1,6 +1,6 @@
 {
   "name": "@atproto/identity",
-  "version": "0.5.31",
+  "version": "0.5.32",
   "license": "MIT",
   "description": "Library for decentralized identities in atproto using DIDs and handles",
   "keywords": [
@@ -41,7 +41,6 @@
     "@types/cors": "^2.8.19",
     "cors": "^2.8.5",
     "express": "^4.18.2",
-    "get-port": "^6.1.2",
     "vitest": "^5.1.1"
   },
   "scripts": {

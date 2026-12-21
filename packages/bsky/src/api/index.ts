@@ -41,6 +41,7 @@ import getSuggestedFeeds from './app/bsky/feed/getSuggestedFeeds.js'
 import getTimeline from './app/bsky/feed/getTimeline.js'
 import searchPosts from './app/bsky/feed/searchPosts.js'
 import searchPostsV2 from './app/bsky/feed/searchPostsV2.js'
+import searchTopics from './app/bsky/feed/searchTopics.js'
 import getActorStarterPacks from './app/bsky/graph/getActorStarterPacks.js'
 import getBlocks from './app/bsky/graph/getBlocks.js'
 import getFollowers from './app/bsky/graph/getFollowers.js'
@@ -109,6 +110,7 @@ import queryLabels from './com/atproto/label/queryLabels.js'
 import getRecord from './com/atproto/repo/getRecord.js'
 import fetchLabels from './com/atproto/temp/fetchLabels.js'
 import internalGetProfiles from './internal/bsky/actor/getProfiles.js'
+import internalSendNotification from './internal/bsky/contact/sendNotification.js'
 import internalGetPosts from './internal/bsky/feed/getPosts.js'
 
 export * as health from './health.js'
@@ -158,6 +160,7 @@ export default function (server: Server, ctx: AppContext) {
   getPosts(server, ctx)
   searchPosts(server, ctx)
   searchPostsV2(server, ctx)
+  searchTopics(server, ctx)
   getActorLikes(server, ctx)
   getProfile(server, ctx)
   getProfiles(server, ctx)
@@ -236,5 +239,6 @@ export default function (server: Server, ctx: AppContext) {
   queryLabels(server, ctx)
   // internal.bsky
   internalGetProfiles(server, ctx)
+  internalSendNotification(server, ctx)
   internalGetPosts(server, ctx)
 }

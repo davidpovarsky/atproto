@@ -980,6 +980,23 @@ describe('Atmosphere Explore', () => {
       expect(profiles).not.toHaveBeenCalled()
     })
 
+    it('returns valid avatar colors as the overlay color', async () => {
+      await using fixture = await setup({
+        apps: [
+          { id: 'a', avatarColor: '#21DD67' },
+          { id: 'b', avatarColor: 'red' },
+          { id: 'c', avatarColor: null },
+        ],
+      })
+      const { status, body } = await fixture.queryApps()
+      expect(status).toBe(200)
+      expect(body.apps).toEqual([
+        { id: 'a', overlayColor: '#21DD67' },
+        { id: 'b' },
+        { id: 'c' },
+      ])
+    })
+
     test.each([
       { category: 'Writing', expected: ['11', '10'] },
       { category: 'writing', expected: [] },
@@ -2544,7 +2561,7 @@ describe('Atmosphere recommendations', () => {
     },
   )
 
-  it('populates publication subscriptions alongside article and gallery likes without preview hydration', async () => {
+  it('populates viewer states without preview hydration and omits subscribed publications', async () => {
     await using fixture = await setup()
     fixture.iris.activityResponse = {
       items: [docUri, galleryUri, doc2Uri].map((uri) => ({ uri })),
@@ -2606,7 +2623,6 @@ describe('Atmosphere recommendations', () => {
       },
       { view: { viewer: { like: favorite } } },
       { view: { viewer: {}, publisher: { viewer: { subscription } } } },
-      { view: { viewer: { subscription }, subscriptionCount: 4 } },
     ])
     expect(
       byActor.mock.calls.filter(
@@ -2624,7 +2640,7 @@ describe('Atmosphere recommendations', () => {
       { view: { viewer: {}, publisher: { viewer: {} } } },
       { view: { viewer: {} } },
       { view: { viewer: {}, publisher: { viewer: {} } } },
-      { view: { viewer: {} } },
+      { view: { viewer: {}, subscriptionCount: 4 } },
     ])
   })
 

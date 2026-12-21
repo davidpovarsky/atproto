@@ -1,5 +1,39 @@
 # @atproto/pds
 
+## 0.7.2
+
+### Patch Changes
+
+- [#6173](https://github.com/bluesky-social/atproto/pull/6173) [`adc9366`](https://github.com/bluesky-social/atproto/commit/adc93663cabec350378e527c31554971ef970472) Thanks [@matthieusieben](https://github.com/matthieusieben)! - **A PDS with an S3 blob store now needs `s3:ListBucket` on its bucket**, to list a deleted account's objects. Without it, account deletions still succeed, but the PDS removes none of their data, and a deleted DID can't be created on it again, until the permission is granted. Each attempt logs an error that names the permission.
+  
+  Make account deletion durable. Deleting an account hides its actor store with an atomic rename, sequences its tombstone, then deletes its rows, each step idempotent so that a failed deletion is finished by retrying it. A sweep then removes the hidden store and the account's blobs, retrying until it succeeds, and a DID can't be re-created while its store is hidden. `com.atproto.admin.deleteAccount` no longer sequences a tombstone for a DID with nothing to delete, and deletes a store without an account only once it has gone unchanged for 10 minutes, since a more recent one may belong to an account being created. Opening a SQLite database no longer creates it unless the caller passes `create: true`, as first boot and actor store creation do. Opening an actor store that has no schema fails with `Actor store is unreadable`, logs its DID and counts it in `actor_store.unreadable`: its account must be deleted, or its store restored. `BlobStore` implementations must now provide `deleteAll()`, which deletes every blob of an account without needing their CIDs; `S3BlobStore` implements it by listing the account's objects.
+- Updated dependencies [[`adc9366`](https://github.com/bluesky-social/atproto/commit/adc93663cabec350378e527c31554971ef970472), [`ed37ea1`](https://github.com/bluesky-social/atproto/commit/ed37ea1e060b93e110276ddb9673daca85c0c5f1)]:
+  - @atproto/aws@0.4.3
+  - @atproto/repo@0.13.0
+  - @atproto/lex-data@0.1.13
+  - @atproto/common@0.8.17
+  - @atproto/lex-cbor@0.1.13
+  - @atproto/lex-client@0.7.5
+  - @atproto/lex-document@0.2.2
+  - @atproto/lex-json@0.2.1
+  - @atproto/lex-schema@0.4.2
+  - @atproto/space@0.1.2
+  - @atproto/star@0.1.2
+  - @atproto/xrpc-server@0.13.24
+  - @atproto/oauth-provider@0.30.1
+  - @atproto/identity@0.5.32
+  - @atproto-labs/xrpc-utils@0.1.45
+
+## 0.7.1
+
+### Patch Changes
+
+- [#6161](https://github.com/bluesky-social/atproto/pull/6161) [`545fb4d`](https://github.com/bluesky-social/atproto/commit/545fb4dc55b768e511e34c75ab9521834f594e2b) Thanks [@matthieusieben](https://github.com/matthieusieben)! - `start()` takes a `socket` option: a server already listening on the configured port, whose socket it takes over rather than listening on the port itself.
+
+- [#5831](https://github.com/bluesky-social/atproto/pull/5831) [`6cac99b`](https://github.com/bluesky-social/atproto/commit/6cac99b3028ae08a73b13b11400405d24a631c89) Thanks [@fatfingers23](https://github.com/fatfingers23)! - Allow an entryway to migrate an existing did:plc or did:web account into a PDS by calling `com.atproto.server.createAccount` with its service JWT and no `plcOp`. `com.atproto.identity.getRecommendedDidCredentials` no longer returns `rotationKeys` for non-PLC DIDs.
+
+- [#6172](https://github.com/bluesky-social/atproto/pull/6172) [`14ffd74`](https://github.com/bluesky-social/atproto/commit/14ffd74515ba171a98bdd0323c41ff6fff99ba18) Thanks [@matthieusieben](https://github.com/matthieusieben)! - `PDS_SQLITE_DISABLE_WAL_AUTO_CHECKPOINT` disables WAL auto-checkpointing on the sequencer database too, whose SQLite pragmas were never applied.
+
 ## 0.7.0
 
 ### Minor Changes

@@ -1,6 +1,6 @@
 {
   "name": "@atproto/bsky",
-  "version": "0.5.37",
+  "version": "0.6.2",
   "license": "MIT",
   "description": "Reference implementation of app.bsky App View (Bluesky API)",
   "keywords": [
@@ -45,6 +45,7 @@
     "@atproto/lex-client": "workspace:^",
     "@atproto/lex-data": "workspace:^",
     "@atproto/lex-json": "workspace:^",
+    "@atproto/lex-rpc": "workspace:^",
     "@atproto/lex-schema": "workspace:^",
     "@atproto/repo": "workspace:^",
     "@atproto/sync": "workspace:^",

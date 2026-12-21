@@ -28,6 +28,7 @@ import { InboxNotificationService } from '../inbox/producers.js'
 import { com, tools } from '../lexicons/index.js'
 import { httpLogger as log } from '../logger.js'
 import { reportRowFromEvent } from '../report/create.js'
+import { getEventActivityMetadata } from '../report/metadata.js'
 import { LABELER_HEADER_NAME, type ParsedLabelers } from '../util.js'
 import type { VideoInvalidator } from '../video-invalidator.js'
 import {
@@ -35,6 +36,7 @@ import {
   lockTagSubject,
   removeExpiringTags,
 } from './expiring-tags.js'
+import { processReportAction } from './report.js'
 import {
   adjustModerationSubjectStatus,
   getStatusIdentifierFromEvent,
@@ -449,11 +451,38 @@ export class ModerationService {
       .executeTakeFirst()
   }
 
-  async resolveSubjectsForAccount(
-    did: DidString,
-    createdBy: DidString,
+  async acknowledgeAccountSubjects(
     accountEvent: ModerationEventRow,
+    {
+      isAutomated,
+      inboxPushEnabled,
+    }: { isAutomated?: boolean; inboxPushEnabled?: boolean },
   ) {
+    const { action, subjectDid: did, subjectType, createdBy } = accountEvent
+    if (
+      !accountEvent.meta?.acknowledgeAccountSubjects ||
+      (action !== tools.ozone.moderation.defs.modEventTakedown.$type &&
+        action !== tools.ozone.moderation.defs.modEventAcknowledge.$type)
+    ) {
+      return
+    }
+
+    if (subjectType === com.atproto.admin.defs.repoRef.$type) {
+      await processReportAction({
+        db: this.db,
+        inboxStartAt: this.cfg.inbox.startAt,
+        inboxPushEnabled,
+        subjectDid: did,
+        subjectUri: null,
+        subjectType,
+        eventId: accountEvent.id,
+        eventType: action,
+        createdBy,
+        reportAction: { allOwned: true, isAutomated },
+        metadata: getEventActivityMetadata(accountEvent.modTool ?? undefined),
+      })
+    }
+
     const subjectsToBeResolved = await this.db.db
       .selectFrom('moderation_subject_status')
       .where('did', '=', did)
@@ -722,6 +751,24 @@ export class ModerationService {
       event,
     )
 
+    let durationInHours: number | undefined
+    if (tools.ozone.moderation.defs.modEventMuteReporter.$isTypeOf(event)) {
+      durationInHours = event.durationInHours ?? 24
+    } else if (tools.ozone.moderation.defs.modEventMute.$isTypeOf(event)) {
+      durationInHours = event.durationInHours || 24
+    } else if ('durationInHours' in event) {
+      durationInHours = event.durationInHours || undefined
+    }
+
+    let expiresAt: DatetimeString | undefined
+    if (
+      (tools.ozone.moderation.defs.modEventTakedown.$isTypeOf(event) ||
+        tools.ozone.moderation.defs.modEventMute.$isTypeOf(event)) &&
+      durationInHours
+    ) {
+      expiresAt = toDatetimeString(addHoursToDate(durationInHours, createdAt))
+    }
+
     const modEvent = await this.db.db
       .insertInto('moderation_event')
       .values({
@@ -737,17 +784,9 @@ export class ModerationService {
         negateLabelVals,
         addedTags,
         removedTags,
-        durationInHours:
-          'durationInHours' in event && event.durationInHours
-            ? Number(event.durationInHours)
-            : null,
+        durationInHours,
         meta: Object.assign(meta, subjectInfo.meta),
-        expiresAt:
-          (tools.ozone.moderation.defs.modEventTakedown.$isTypeOf(event) ||
-            tools.ozone.moderation.defs.modEventMute.$isTypeOf(event)) &&
-          event.durationInHours
-            ? toDatetimeString(addHoursToDate(event.durationInHours, createdAt))
-            : undefined,
+        expiresAt,
         subjectType: subjectInfo.subjectType,
         subjectDid: subjectInfo.subjectDid,
         subjectUri: subjectInfo.subjectUri,
@@ -1625,16 +1664,48 @@ export class ModerationService {
       exp,
       cts: currentDatetimeString(),
     }))
-    const toNegate = negate.map((val) => ({
-      src: this.cfg.service.did,
-      uri,
-      cid: cid ?? undefined,
-      val,
-      neg: true,
-      cts: currentDatetimeString(),
-    }))
+    const toNegate = (await this.findLabelsToNegate(uri, cid, negate)).map(
+      (label) => ({
+        src: this.cfg.service.did,
+        uri,
+        cid: label.cid,
+        val: label.val,
+        neg: true,
+        cts: currentDatetimeString(),
+      }),
+    )
     const formatted = [...toCreate, ...toNegate]
     return this.createLabels(formatted)
+  }
+
+  /*
+   * A negation only cancels a label with the same CID, and an edited post has a
+   * new CID, so a label applied to an earlier version must be negated with that
+   * version's CID. Values with no label of ours to cancel keep the given CID.
+   */
+  private async findLabelsToNegate(
+    uri: UriString,
+    cid: string | null,
+    vals: string[],
+  ): Promise<{ val: string; cid?: string }[]> {
+    if (!vals.length || !uri.startsWith('at://')) {
+      return vals.map((val) => ({ val, cid: cid ?? undefined }))
+    }
+    const now = currentDatetimeString()
+    const existing = await this.db.db
+      .selectFrom('label')
+      .where('src', '=', this.cfg.service.did)
+      .where('uri', '=', uri)
+      .where('val', 'in', vals)
+      .where('neg', '=', false)
+      .where((eb) => eb.or([eb('exp', 'is', null), eb('exp', '>', now)]))
+      .select(['val', 'cid'])
+      .execute()
+    return vals.flatMap((val) => {
+      const cids = existing.filter((row) => row.val === val).map((r) => r.cid)
+      if (!cids.length) return [{ val, cid: cid ?? undefined }]
+      return cids.map((labelCid) => ({ val, cid: labelCid || undefined }))
+    })
   }
 
   async createLabels(

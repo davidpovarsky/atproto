@@ -1,10 +1,12 @@
 /*
   How AppView verifies auth:
-  1. `standardRead`, `standardWriteService`, `standardReadOptional`: called by app clients or 3p labelers. Service JWT signed with the user's account key (or with a labeler's label key when `iss` is `did:plc:x#atproto_labeler`),
-      an entryway session token, or a BSG token carrying the scope in the verifier's name (`read` or `write:service`). Service JWTs and entryway session tokens are accepted by all three. Used across `app.bsky.*`.
-  2. `role`: called by administrators and internal services such as Rolodex. Basic auth with username `admin` and a configured admin password. Used for contact notifications and admin-capable routes.
-  3. `internal`: called by internal services such as Chat. Token signed with the secret configured for the service named by `iss`. `sub` is the user's DID, when the call is for a user. Same access as the admin password.
-  4. `modService`: called by Ozone. Service JWT signed with its labeler key, or its account key for legacy issuers without a fragment. Accepted on `com.atproto.admin.getSubjectStatus` and `com.atproto.admin.updateSubjectStatus` through `roleOrModService`.
+  1. `standardRead`, `standardWriteService`, `standardReadOptional`: called by app clients or 3p labelers. Service JWT signed with the user's account key (or with a third-party labeler's label key),
+      or a BSG token carrying the scope in the verifier's name (`read` or `write:service`).
+    - Used across `app.bsky.*`.
+  2. `internal`: called by internal services. Token signed with the secret configured for the service named by `iss`. `sub` is the user's DID, when the call is for a user.
+    - Used across `internal.bsky.*`, and possibly some other route that existed before the `internal.bsky.*` pattern.
+  3. `modService`: called by Ozone. Service JWT signed with its labeler key.
+    - Used in ad-hoc endpoints. Ideally, we'd have some NSID pattern for mod-service only, and separated routes from app-facing routes.
 
   Optional variants allow anonymous requests.
 */
@@ -20,7 +22,6 @@ import {
   ForbiddenError,
   type VerifySignatureWithKeyFn,
   cryptoVerifySignatureWithKey,
-  extractUrlNsid,
   parseReqNsid,
   verifyJwt as verifyServiceJwt,
 } from '@atproto/xrpc-server'
@@ -50,11 +51,12 @@ type ScopedStandardAuthOpts = StandardAuthOpts & {
 
 type BsgScope = 'read' | 'write:service'
 
-enum RoleStatus {
-  Valid,
-  Invalid,
-  Missing,
-}
+type ServiceJwtCredsBuilder<T> = (
+  issuer: ServiceJwtIssuer,
+  aud: string,
+  token: string,
+  opts: StandardAuthOpts,
+) => T
 
 type NullOutput = {
   credentials: {
@@ -69,14 +71,8 @@ type StandardOutput = {
     /** @note we don't validate this to be a {@link DidString} (we might want to in the future) */
     aud: string
     iss: DidString
-    /** The service JWT from the user's PDS: wrapped in BSG's token as `service_auth`, or sent directly. Undefined for entryway session tokens and for BSG tokens without `service_auth` (OAuth). */
+    /** The service JWT from the user's PDS: wrapped in BSG's token as `service_auth`, or sent directly. Undefined for BSG tokens without `service_auth` (OAuth). */
     serviceJwt?: string
-  }
-}
-
-type RoleOutput = {
-  credentials: {
-    type: 'role'
   }
 }
 
@@ -102,34 +98,28 @@ type ModServiceOutput = {
   credentials: {
     type: 'mod_service'
     aud: DidString
-    iss: DidString | `${DidString}#${string}`
+    iss: DidString
   }
 }
-
-const ALLOWED_AUTH_SCOPES = new Set([
-  'com.atproto.access',
-  'com.atproto.appPass',
-  'com.atproto.appPassPrivileged',
-])
 
 type AuthVerifierOpts = {
   ownDid: DidString
   alternateAudienceDids: DidString[]
   modServiceDid: DidString
-  adminPasses: string[]
-  entrywayJwtPublicKey?: KeyObject
   bsgJwtSecret?: Uint8Array
   internalServiceSecrets?: Record<string, Uint8Array>
+  disableAnonymous?: boolean
+  disableService?: boolean
 }
 
 export class AuthVerifier {
   public ownDid: DidString
   public standardAudienceDids: Set<DidString>
   public modServiceDid: DidString
-  private adminPasses: Set<string>
-  private entrywayJwtPublicKey?: KeyObject
   private bsgJwtSecret?: Uint8Array
   private internalServiceSecrets: Map<string, Uint8Array>
+  private readonly disableAnonymous: boolean
+  private readonly disableService: boolean
 
   constructor(
     public dataplane: DataPlaneClient,
@@ -141,12 +131,12 @@ export class AuthVerifier {
       ...opts.alternateAudienceDids,
     ])
     this.modServiceDid = opts.modServiceDid
-    this.adminPasses = new Set(opts.adminPasses)
-    this.entrywayJwtPublicKey = opts.entrywayJwtPublicKey
     this.bsgJwtSecret = opts.bsgJwtSecret
     this.internalServiceSecrets = new Map(
       Object.entries(opts.internalServiceSecrets ?? {}),
     )
+    this.disableAnonymous = opts.disableAnonymous ?? false
+    this.disableService = opts.disableService ?? false
   }
 
   // #region Auth-verification methods.
@@ -154,22 +144,28 @@ export class AuthVerifier {
   // `scope` is the scope required from BSG tokens. With `requireUser`, a
   // request without a user is rejected inside the try, so it's counted as a
   // failure.
-  private standardOptionalParameterized(
+  private standardOrModServiceOptionalParameterized<
+    T extends StandardOutput | ModServiceOutput,
+  >(
     opts: ScopedStandardAuthOpts & { requireUser: true },
-  ): (ctx: ReqCtx) => Promise<StandardOutput>
-  private standardOptionalParameterized(
+    buildServiceJwtCreds: ServiceJwtCredsBuilder<T>,
+  ): (ctx: ReqCtx) => Promise<StandardOutput | T>
+  private standardOrModServiceOptionalParameterized<
+    T extends StandardOutput | ModServiceOutput,
+  >(
     opts: ScopedStandardAuthOpts & { requireUser: false },
-  ): (ctx: ReqCtx) => Promise<StandardOutput | NullOutput>
-  private standardOptionalParameterized(opts: ScopedStandardAuthOpts) {
-    return async (ctx: ReqCtx): Promise<StandardOutput | NullOutput> => {
-      let verifier: AuthVerifierName = 'standard'
-      let did: string | undefined
-      let appPassword: boolean | undefined
-      let iat: number | undefined
-      let err: unknown
+    buildServiceJwtCreds: ServiceJwtCredsBuilder<T>,
+  ): (ctx: ReqCtx) => Promise<StandardOutput | T | NullOutput>
+  private standardOrModServiceOptionalParameterized<
+    T extends StandardOutput | ModServiceOutput,
+  >(
+    opts: ScopedStandardAuthOpts,
+    buildServiceJwtCreds: ServiceJwtCredsBuilder<T>,
+  ) {
+    return async (ctx: ReqCtx): Promise<StandardOutput | T | NullOutput> => {
+      let verifier: AuthVerifierName = 'service'
       try {
         if (isBearerToken(ctx.req)) {
-          // @NOTE temporarily accept entryway session tokens to shed load from PDS instances
           const token = bearerTokenFromReq(ctx.req)
           if (!token) {
             throw new AuthRequiredError('missing jwt', 'MissingJwt')
@@ -182,120 +178,50 @@ export class AuthVerifier {
           }
           if (header.typ === BSG_JWT_TYP) {
             verifier = 'bsg'
-            // await so a rejection is caught below and logged as a failure
-            return await this.bsg(ctx, token, opts.scope, opts.requireUser)
-          }
-          if (header.typ === 'at+jwt') {
-            verifier = 'entrywaySession'
-            // Claimed session, for logging. Only trusted once entrywaySession() succeeds.
-            ;({ did, appPassword, iat } = claimedSession(token))
-            // we should never use entryway session tokens in the case of flexible auth audiences (namely in the case of getFeed)
-            if (opts.skipAudCheck) {
-              throw new AuthRequiredError('Malformed token', 'InvalidToken')
-            }
-            // await so a rejection is caught below and logged as a failure
-            return await this.entrywaySession(token)
+            return this.bsg(ctx, token, opts.scope, opts.requireUser)
           }
 
-          const { iss, aud } = await this.verifyServiceJwt(ctx, token, {
+          const { issuer, aud } = await this.verifyServiceJwt(ctx, token, {
             lxmCheck: opts.lxmCheck,
-            iss: null,
             aud: null,
           })
-          if (
-            !opts.skipAudCheck &&
-            !(this.standardAudienceDids as Set<string>).has(aud)
-          ) {
-            throw new AuthRequiredError(
-              'jwt audience does not match service did',
-              'BadJwtAudience',
-            )
+          const creds = buildServiceJwtCreds(issuer, aud, token, opts)
+          if (creds.credentials.type === 'mod_service') {
+            verifier = 'modService'
+          } else if (this.disableService) {
+            throw new AuthRequiredError('Service JWT auth is disabled')
           }
-
-          // Direct atproto-proxy token, from the PDS. For deployments without a BSG.
-          return {
-            credentials: {
-              type: 'standard',
-              // The fragment only selects the key to be used for verification.
-              iss: issuerDid(iss),
-              aud,
-              serviceJwt: token,
-            },
-          }
+          return creds
         } else {
-          if (opts.requireUser) {
+          if (opts.requireUser || this.disableAnonymous) {
             throw new AuthRequiredError(undefined, 'AuthMissing')
           }
           verifier = 'anonymous'
           return this.nullCreds()
         }
-      } catch (e) {
-        err = e
-        throw e
       } finally {
-        events.authVerifierRequest(verifier, {
-          did,
-          appPassword,
-          iat,
-          method: extractUrlNsid(ctx.req.originalUrl),
-          userAgent: ctx.req.headers['user-agent'],
-          origin: ctx.req.headers.origin,
-          err,
-        })
+        events.authVerifierRequest(verifier)
       }
     }
   }
 
   standardReadOptional = (opts: StandardAuthOpts = {}) =>
-    this.standardOptionalParameterized({
-      ...opts,
-      scope: 'read',
-      requireUser: false,
-    })
+    this.standardOrModServiceOptionalParameterized(
+      { ...opts, scope: 'read', requireUser: false },
+      this.standardCreds,
+    )
 
   standardRead = (opts: StandardAuthOpts = {}) =>
-    this.standardOptionalParameterized({
-      ...opts,
-      scope: 'read',
-      requireUser: true,
-    })
+    this.standardOrModServiceOptionalParameterized(
+      { ...opts, scope: 'read', requireUser: true },
+      this.standardCreds,
+    )
 
   standardWriteService = (opts: StandardAuthOpts = {}) =>
-    this.standardOptionalParameterized({
-      ...opts,
-      scope: 'write:service',
-      requireUser: true,
-    })
-
-  role = (ctx: ReqCtx): RoleOutput => {
-    events.authVerifierRequest('role')
-    if (this.checkAdminPassword(ctx.req) !== RoleStatus.Valid) {
-      throw new AuthRequiredError()
-    }
-    return { credentials: { type: 'role' } }
-  }
-
-  standardReadOrRoleOptional = async (
-    ctx: ReqCtx,
-  ): Promise<StandardOutput | RoleOutput | NullOutput> => {
-    if (isBearerToken(ctx.req)) {
-      // A bearer token can be a BSG token without `sub` (anonymous request).
-      // `standardRead` would reject it, so this uses `standardReadOptional`.
-      return await this.standardReadOptional()(ctx)
-    } else {
-      const status = this.checkAdminPassword(ctx.req)
-      events.authVerifierRequest(
-        status === RoleStatus.Missing ? 'anonymous' : 'role',
-      )
-      if (status === RoleStatus.Valid) {
-        return { credentials: { type: 'role' } }
-      } else if (status === RoleStatus.Missing) {
-        return this.nullCreds()
-      } else {
-        throw new AuthRequiredError()
-      }
-    }
-  }
+    this.standardOrModServiceOptionalParameterized(
+      { ...opts, scope: 'write:service', requireUser: true },
+      this.standardCreds,
+    )
 
   internal = async (ctx: ReqCtx): Promise<InternalOutput> => {
     events.authVerifierRequest('internal')
@@ -305,129 +231,68 @@ export class AuthVerifier {
   modService = async (reqCtx: ReqCtx): Promise<ModServiceOutput> => {
     events.authVerifierRequest('modService')
     const token = bearerTokenFromReq(reqCtx.req)
-    const { iss, aud } = await this.verifyServiceJwt(reqCtx, token, {
-      aud: this.ownDid,
-      iss: [this.modServiceDid, `${this.modServiceDid}#atproto_labeler`],
+    const aud = this.ownDid
+    const { issuer } = await this.verifyServiceJwt(reqCtx, token, {
+      aud,
+      // Ozone's account key authenticates as a user.
+      expectedIssuer: {
+        did: this.modServiceDid,
+        fragment: LABELER_ISSUER_FRAGMENT,
+      },
     })
-    return { credentials: { type: 'mod_service', aud, iss } }
+    return this.modServiceCreds(issuer.did, aud)
   }
 
-  roleOrModService = async (
-    reqCtx: ReqCtx,
-  ): Promise<RoleOutput | ModServiceOutput> => {
-    if (isBearerToken(reqCtx.req)) {
-      return this.modService(reqCtx)
-    } else {
-      return this.role(reqCtx)
-    }
-  }
+  /**
+   * @deprecated Mod service needs should get dedicated endpoints.
+   * They can share internal code with related app-facing endpoints.
+   */
+  standardOrModService = () =>
+    this.standardOrModServiceOptionalParameterized(
+      { scope: 'read', requireUser: true },
+      this.standardOrModServiceCreds,
+    )
+
+  /**
+   * @deprecated Mod service needs should get dedicated endpoints.
+   * They can share internal code with related app-facing endpoints.
+   */
+  standardOrModServiceOptional = () =>
+    this.standardOrModServiceOptionalParameterized(
+      { scope: 'read', requireUser: false },
+      this.standardOrModServiceCreds,
+    )
 
   // #endregion
 
   // #region Credential parsing.
 
   parseCreds(
-    creds:
-      | StandardOutput
-      | RoleOutput
-      | InternalOutput
-      | ModServiceOutput
-      | NullOutput,
+    creds: StandardOutput | InternalOutput | ModServiceOutput | NullOutput,
   ): ParsedCreds {
-    const viewer =
-      creds.credentials.type === 'standard'
-        ? creds.credentials.iss
-        : creds.credentials.type === 'internal'
-          ? creds.credentials.sub
-          : null
+    const { credentials } = creds
+    const isInternal = credentials.type === 'internal'
+    const isModService = credentials.type === 'mod_service'
 
-    const isAdminAccess =
-      creds.credentials.type === 'role' || creds.credentials.type === 'internal'
+    // The mod service's viewer is Ozone's DID, and the AppView skips the viewer's blocks.
+    // This is debatable: the mod service isn't a user, so it could have no viewer.
+    const viewer = isInternal ? credentials.sub : credentials.iss
 
-    const includeTakedownsAnd3pBlocks =
-      isAdminAccess ||
-      creds.credentials.type === 'mod_service' ||
-      (creds.credentials.type === 'standard' &&
-        this.isModService(creds.credentials.iss))
-
-    const canPerformTakedown =
-      isAdminAccess || creds.credentials.type === 'mod_service'
-
-    const isModService =
-      creds.credentials.type === 'mod_service' ||
-      (creds.credentials.type === 'standard' &&
-        this.isModService(creds.credentials.iss))
+    const privileged = isInternal || isModService
 
     return {
       viewer,
-      includeTakedowns: includeTakedownsAnd3pBlocks,
-      include3pBlocks: includeTakedownsAnd3pBlocks,
-      canPerformTakedown,
+      includeTakedowns: privileged,
+      include3pBlocks: privileged,
+      canPerformTakedown: privileged,
       isModService,
-      skipViewerBlocks: isModService && viewer !== null,
+      skipViewerBlocks: isModService,
     }
   }
 
   // #endregion
 
   // #region Helpers.
-
-  // @NOTE this auth verifier method is not recommended to be implemented by most appviews
-  // this is a short term fix to remove proxy load from Bluesky's PDS and in line with possible
-  // future plans to have the client talk directly with the appview
-  private entrywaySession = async (
-    token: string | null,
-  ): Promise<StandardOutput> => {
-    if (!token) {
-      throw new AuthRequiredError(undefined, 'AuthMissing')
-    }
-
-    // if entryway jwt key not configured then do not parsed these tokens
-    if (!this.entrywayJwtPublicKey) {
-      throw new AuthRequiredError('Malformed token', 'InvalidToken')
-    }
-
-    const res = await jose
-      .jwtVerify(token, this.entrywayJwtPublicKey)
-      .catch((err) => {
-        if (err?.['code'] === 'ERR_JWT_EXPIRED') {
-          throw new AuthRequiredError('Token has expired', 'ExpiredToken')
-        }
-        throw new AuthRequiredError(
-          'Token could not be verified',
-          'InvalidToken',
-        )
-      })
-
-    const { sub, aud, scope, cnf } = res.payload
-    if (typeof cnf !== 'undefined') {
-      // Proof-of-Possession (PoP) tokens are not allowed here
-      // https://www.rfc-editor.org/rfc/rfc7800.html
-      throw new AuthRequiredError(
-        'Malformed token: DPoP not supported',
-        'InvalidToken',
-      )
-    }
-    if (typeof sub !== 'string' || !sub.startsWith('did:')) {
-      throw new AuthRequiredError('Malformed token', 'InvalidToken')
-    } else if (
-      typeof aud !== 'string' ||
-      !aud.startsWith('did:web:') ||
-      !aud.endsWith('.bsky.network')
-    ) {
-      throw new AuthRequiredError('Bad token aud', 'InvalidToken')
-    } else if (typeof scope !== 'string' || !ALLOWED_AUTH_SCOPES.has(scope)) {
-      throw new AuthRequiredError('Bad token scope', 'InvalidToken')
-    }
-
-    return {
-      credentials: {
-        type: 'standard',
-        aud: this.ownDid,
-        iss: sub as DidString,
-      },
-    }
-  }
 
   // BSG token, issued by BSG for the requests it forwards. Without `sub`, the
   // request is anonymous.
@@ -463,18 +328,7 @@ export class AuthVerifier {
     if (!isDidString(payload.sub)) {
       throw new AuthRequiredError('Malformed token', 'InvalidToken')
     }
-    return {
-      credentials: {
-        type: 'standard',
-        aud: this.ownDid,
-        iss: payload.sub,
-        // From atproto-proxy, has a service JWT. From oauth, it doesn't have a service JWT.
-        serviceJwt:
-          typeof payload.service_auth === 'string'
-            ? payload.service_auth
-            : undefined,
-      },
-    }
+    return this.bsgCreds(payload.sub, payload.service_auth)
   }
 
   // Token signed by an internal service, such as Chat, with the secret
@@ -505,13 +359,8 @@ export class AuthVerifier {
     if (payload.sub !== undefined && !isDidString(payload.sub)) {
       throw new AuthRequiredError('Malformed token', 'InvalidToken')
     }
-    return {
-      credentials: {
-        type: 'internal',
-        iss: issuer,
-        sub: payload.sub ?? null,
-      },
-    }
+    events.internalAuthVerified(issuer)
+    return this.internalCreds(issuer, payload.sub ?? null)
   }
 
   // Verifies tokens signed with a shared secret.
@@ -549,44 +398,32 @@ export class AuthVerifier {
     return payload
   }
 
-  private checkAdminPassword(req: express.Request): RoleStatus {
-    const parsed = parseBasicAuth(req.headers.authorization || '')
-    if (!parsed) {
-      return RoleStatus.Missing
-    }
-    const { username, password } = parsed
-    if (username === 'admin' && this.adminPasses.has(password)) {
-      return RoleStatus.Valid
-    }
-    return RoleStatus.Invalid
-  }
-
-  private async verifyServiceJwt<
-    TOptions extends {
-      iss: string[] | null
+  private async verifyServiceJwt(
+    reqCtx: ReqCtx,
+    jwtStr: string | null,
+    opts: {
+      expectedIssuer?: ServiceJwtIssuer
       aud: string | null
       lxmCheck?: (method?: string) => boolean
     },
-  >(reqCtx: ReqCtx, jwtStr: string | null, opts: TOptions) {
+  ) {
+    const { expectedIssuer } = opts
+    let parsedIssuer: ServiceJwtIssuer | undefined
     const getSigningKey = async (
       iss: string,
       _forceRefresh: boolean, // @TODO consider propagating to dataplane
     ): Promise<string> => {
-      if (opts.iss !== null && !opts.iss.includes(iss)) {
+      // verifyJwt can retry the key lookup for the same issuer.
+      const issuer = (parsedIssuer ??= parseServiceJwtIssuer(iss))
+      if (
+        expectedIssuer &&
+        (issuer.did !== expectedIssuer.did ||
+          issuer.fragment !== expectedIssuer.fragment)
+      ) {
         throw new AuthRequiredError('Untrusted issuer', 'UntrustedIss')
       }
-      const [did, serviceId] = iss.split('#')
-      if (!isDidString(did)) {
-        throw new AuthRequiredError('identity unknown')
-      }
-
-      const keyId = serviceKeyId(serviceId)
-      if (!keyId) {
-        throw new AuthRequiredError(
-          `unsupported jwt iss service id: #${serviceId}`,
-          'BadJwtIss',
-        )
-      }
+      const { did } = issuer
+      const keyId = getServiceJwtSigningKeyId(issuer)
       let identity: GetIdentityByDidResponse
       try {
         identity = await this.dataplane.getIdentityByDid({ did })
@@ -631,21 +468,79 @@ export class AuthVerifier {
     )
     assertLxmCheck()
 
+    if (!parsedIssuer) {
+      throw new AuthRequiredError('jwt iss is not a valid did', 'BadJwtIss')
+    }
+    return { issuer: parsedIssuer, aud: payload.aud }
+  }
+
+  private isModServiceIssuer(issuer: ServiceJwtIssuer): boolean {
+    return (
+      issuer.did === this.modServiceDid &&
+      issuer.fragment === LABELER_ISSUER_FRAGMENT
+    )
+  }
+
+  // #endregion
+
+  // #region Credential builders.
+
+  private bsgCreds(iss: DidString, serviceAuth: unknown): StandardOutput {
     return {
-      iss: payload.iss as (DidString | `${DidString}#${string}`) &
-        (TOptions extends { iss: ReadonlyArray<infer I> } ? I : unknown),
-      aud: payload.aud as string &
-        (TOptions extends { aud: infer A extends string } ? A : unknown),
+      credentials: {
+        type: 'standard',
+        aud: this.ownDid,
+        iss,
+        // From atproto-proxy, has a service JWT. From oauth, it doesn't have a service JWT.
+        serviceJwt: typeof serviceAuth === 'string' ? serviceAuth : undefined,
+      },
     }
   }
 
-  private isModService(
-    iss: string,
-  ): iss is DidString | `${DidString}#atproto_labeler` {
-    return [
-      this.modServiceDid,
-      `${this.modServiceDid}#atproto_labeler`,
-    ].includes(iss)
+  private standardCreds: ServiceJwtCredsBuilder<StandardOutput> = (
+    issuer,
+    aud,
+    token,
+    opts,
+  ) => {
+    if (
+      !opts.skipAudCheck &&
+      !(this.standardAudienceDids as Set<string>).has(aud)
+    ) {
+      throw badJwtAudience()
+    }
+    if (this.isModServiceIssuer(issuer)) {
+      throw new AuthRequiredError('Untrusted issuer', 'UntrustedIss')
+    }
+
+    return {
+      credentials: {
+        type: 'standard',
+        iss: issuer.did,
+        aud,
+        serviceJwt: token,
+      },
+    }
+  }
+
+  private modServiceCreds(iss: DidString, aud: DidString): ModServiceOutput {
+    return { credentials: { type: 'mod_service', aud, iss } }
+  }
+
+  private internalCreds(iss: string, sub: DidString | null): InternalOutput {
+    return { credentials: { type: 'internal', iss, sub } }
+  }
+
+  private standardOrModServiceCreds: ServiceJwtCredsBuilder<
+    StandardOutput | ModServiceOutput
+  > = (issuer, aud, token, opts) => {
+    if (!this.isModServiceIssuer(issuer)) {
+      return this.standardCreds(issuer, aud, token, opts)
+    }
+    if (aud !== this.ownDid) {
+      throw badJwtAudience()
+    }
+    return this.modServiceCreds(issuer.did, aud)
   }
 
   private nullCreds(): NullOutput {
@@ -660,8 +555,14 @@ export class AuthVerifier {
   // #endregion
 }
 
+function badJwtAudience(): AuthRequiredError {
+  return new AuthRequiredError(
+    'jwt audience does not match service did',
+    'BadJwtAudience',
+  )
+}
+
 const BEARER = 'Bearer '
-const BASIC = 'Basic '
 
 const BSG_JWT_TYP = 'bsg+jwt'
 const BSG_JWT_ISSUER = 'bsg'
@@ -679,51 +580,39 @@ const bearerTokenFromReq = (req: express.Request): string | null => {
   return header.slice(BEARER.length).trim()
 }
 
-// service refs may look like "did:plc:example#service_id". we want to extract the did part "did:plc:example".
-const issuerDid = (iss: DidString | `${DidString}#${string}`): DidString =>
-  iss.split('#')[0] as DidString
+const ACCOUNT_ISSUER_FRAGMENT = 'atproto'
+const LABELER_ISSUER_FRAGMENT = 'atproto_labeler'
 
-// The service id in `iss` selects the key that signed the JWT: the account key
-// for `#atproto` (or no service id), the labeler key for `#atproto_labeler`.
-// Other service ids are unsupported.
-const serviceKeyId = (serviceId: string | undefined): string | undefined => {
-  if (serviceId === undefined || serviceId === 'atproto') return 'atproto'
-  if (serviceId === 'atproto_labeler') return 'atproto_label'
-  return undefined
+const SIGNING_KEY_ID_BY_FRAGMENT = {
+  [ACCOUNT_ISSUER_FRAGMENT]: 'atproto',
+  [LABELER_ISSUER_FRAGMENT]: 'atproto_label',
+} as const
+
+type ServiceJwtIssuer = {
+  did: DidString
+  fragment?: keyof typeof SIGNING_KEY_ID_BY_FRAGMENT
 }
 
-const claimedSession = (
-  token: string | null,
-): { did?: string; appPassword?: boolean; iat?: number } => {
-  if (!token) return {}
-  try {
-    const { sub, scope, iat } = jose.decodeJwt(token)
-    return {
-      did: typeof sub === 'string' ? sub : undefined,
-      appPassword:
-        scope === 'com.atproto.appPass' ||
-        scope === 'com.atproto.appPassPrivileged',
-      iat: typeof iat === 'number' ? iat : undefined,
-    }
-  } catch {
-    return {}
+export function parseServiceJwtIssuer(iss: string): ServiceJwtIssuer {
+  const [did, fragment, extra] = iss.split('#')
+  if (extra !== undefined || fragment === '' || !isDidString(did)) {
+    throw new AuthRequiredError('jwt iss is not a valid did', 'BadJwtIss')
   }
+  if (fragment === undefined) return { did }
+  if (
+    fragment === ACCOUNT_ISSUER_FRAGMENT ||
+    fragment === LABELER_ISSUER_FRAGMENT
+  ) {
+    return { did, fragment }
+  }
+  throw new AuthRequiredError(
+    `unsupported jwt iss service id: #${fragment}`,
+    'BadJwtIss',
+  )
 }
 
-const parseBasicAuth = (
-  token: string,
-): { username: string; password: string } | null => {
-  if (!token.startsWith(BASIC)) return null
-  const b64 = token.slice(BASIC.length)
-  let parsed: string[]
-  try {
-    parsed = ui8.toString(ui8.fromString(b64, 'base64pad'), 'utf8').split(':')
-  } catch (err) {
-    return null
-  }
-  const [username, password] = parsed
-  if (!username || !password) return null
-  return { username, password }
+export function getServiceJwtSigningKeyId(issuer: ServiceJwtIssuer): string {
+  return SIGNING_KEY_ID_BY_FRAGMENT[issuer.fragment ?? ACCOUNT_ISSUER_FRAGMENT]
 }
 
 const createSecp256k1KeyObject = (
@@ -740,10 +629,6 @@ const createSecp256k1KeyObject = (
       y: ui8.toString(point.subarray(33, 65), 'base64url'),
     },
   })
-}
-
-export const createPublicKeyObject = (publicKeyHex: string): KeyObject => {
-  return createSecp256k1KeyObject(publicKeyHex)
 }
 
 const verifySig = (

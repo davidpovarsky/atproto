@@ -1,5 +1,20 @@
 # @atproto/api
 
+## 0.34.2
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @atproto/common-web@0.5.23
+  - @atproto/lexicon@0.7.25
+  - @atproto/xrpc@0.9.1
+
+## 0.34.1
+
+### Patch Changes
+
+- [#6179](https://github.com/bluesky-social/atproto/pull/6179) [`7a60b77`](https://github.com/bluesky-social/atproto/commit/7a60b775809eac05168c0fcce8fcf6b449a7fed0) Thanks [@estrattonbailey](https://github.com/estrattonbailey)! - Return the CMS avatar color as an optional `overlayColor` on `app.bsky.unspecced.getAtmosphereApps` app cards.
+
 ## 0.34.0
 
 ### Minor Changes

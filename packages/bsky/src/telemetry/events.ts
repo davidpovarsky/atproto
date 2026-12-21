@@ -16,13 +16,7 @@ const meter: Meter = metrics.getMeter('@atproto/bsky')
 const logger: Logger = logs.getLogger('@atproto/bsky')
 
 export type AuthVerifierName =
-  | 'standard'
-  | 'entrywaySession'
-  | 'bsg'
-  | 'role'
-  | 'internal'
-  | 'modService'
-  | 'anonymous'
+  'service' | 'bsg' | 'internal' | 'modService' | 'anonymous'
 
 export type HydrationSource =
   'known_likers' | 'known_followers' | 'activity_subscriptions'
@@ -110,6 +104,15 @@ class EventReporter {
       'Requests by selected authentication verifier, including failed attempts; wrapper verifiers are not counted separately',
     valueType: ValueType.INT,
   })
+
+  #internalAuthVerified = meter.createCounter<{ issuer: string }>(
+    'auth.verifier.internal.verified',
+    {
+      description:
+        'Requests verified by the internal verifier, by issuing service. Only verified issuers are counted, so the issuers are the configured services',
+      valueType: ValueType.INT,
+    },
+  )
 
   #hydrationFailedCounter = meter.createCounter<{
     source: HydrationSource
@@ -271,48 +274,23 @@ class EventReporter {
     }
   }
 
-  authVerifierRequest(
-    verifier: AuthVerifierName,
-    {
-      did,
-      appPassword,
-      iat,
-      method,
-      userAgent,
-      origin,
-      err,
-    }: {
-      did?: string
-      appPassword?: boolean
-      iat?: number
-      method?: string
-      userAgent?: string
-      origin?: string
-      err?: unknown
-    } = {},
-  ) {
-    if (verifier === 'entrywaySession') {
-      this.#log('auth_verifier_request', {
-        verifier,
-        did,
-        appPassword,
-        iat,
-        method,
-        userAgent,
-        origin,
-        success: err === undefined,
-        error:
-          err === undefined
-            ? undefined
-            : err instanceof Error
-              ? err.message
-              : String(err),
-      })
-    }
+  authVerifierRequest(verifier: AuthVerifierName) {
     try {
       this.#authVerifierRequests.add(1, { verifier })
     } catch (err) {
       diag.error('Failed to record auth_verifier_request:', err)
+    }
+  }
+
+  /**
+   * @param issuer must be verified: one of the configured internal services,
+   * which bounds the cardinality
+   */
+  internalAuthVerified(issuer: string) {
+    try {
+      this.#internalAuthVerified.add(1, { issuer })
+    } catch (err) {
+      diag.error('Failed to record internal_auth_verified:', err)
     }
   }
 
